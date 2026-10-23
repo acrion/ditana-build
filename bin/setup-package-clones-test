@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Whether the contents of packages.tsv and setup-package-clones are consistent
+# regarding what a fresh host gets.
+#
+# The separation is intentional: the manifest specifies the origin of each clone,
+# while the script says which AUR packages are maintained here and thus require a
+# push URL. This division may fail without notice. A name in the script that does
+# not correspond to any AUR URL in the manifest -- a typo, or a package added to
+# the script but omitted from the manifest -- results in the referenced package
+# lacking a push URL on every host configured using these files, and no warning
+# is issued until an upload from such a host is refused.
+#
+# The script executes as-is, using --dry-run on an empty directory, enabling the
+# test to observe its intended actions instead of duplicating its rules.
+set -uo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SCRIPT=$HERE/setup-package-clones
+MANIFEST=$HERE/../packages.tsv
+[[ -x $SCRIPT ]] || { echo "FAIL: $SCRIPT is missing"; exit 1; }
+[[ -f $MANIFEST ]] || { echo "FAIL: $MANIFEST is missing"; exit 1; }
+
+pass=0; fail=0
+ok() { printf '  ok   %s\n' "$1"; pass=$((pass+1)); }
+no() { printf '  FAIL %s\n' "$1"; fail=$((fail+1)); }
+
+work=$(mktemp -d) || { echo "FAIL: no temporary directory"; exit 1; }
+trap 'rm -rf "$work"' EXIT
+plan=$("$SCRIPT" "$work/packages" --dry-run 2>&1) || {
+    echo "FAIL: setup-package-clones --dry-run failed:"; printf '    %s\n' "$plan"; exit 1; }
+
+mapfile -t maintained < <(sed -n '/^MAINTAINED_AUR_PACKAGES=(/,/^)/{/^ *[a-z0-9]/p}' "$SCRIPT" | tr -d ' ')
+
+echo "the maintained AUR packages:"
+if (( ${#maintained[@]} == 0 )); then
+    no "no maintained package could be read from $SCRIPT"
+fi
+for pkg in "${maintained[@]}"; do
+    # The push URL lacks the .git extension, in contrast to the fetch URL
+    # specified in the manifest.
+    if grep -qE "remote set-url --push [^ ]+ ssh://aur@aur\.archlinux\.org/${pkg}$" <<<"$plan"; then
+        ok "$pkg gets its SSH push URL"
+    else
+        no "$pkg is maintained here, but no clone in packages.tsv fetches https://aur.archlinux.org/$pkg.git"
+    fi
+done
+
+echo
+echo "the manifest:"
+# The pipeline only processes directories whose names begin with a three-digit
+# group (refer to sorted_subdirs). On each host, a clone lacking such a prefix
+# is generated and subsequently remains unprocessed, with no execution logs
+# referencing it.
+unprefixed=$(grep -v '^#' "$MANIFEST" | cut -f1 | grep -v '^$' | grep -vE '^[0-9]{3}-' || true)
+if [[ -z $unprefixed ]]; then
+    ok "every directory carries its build-order prefix"
+else
+    no "directories without a build-order prefix: $(tr '\n' ' ' <<<"$unprefixed")"
+fi
+
+malformed=$(grep -v '^#' "$MANIFEST" | grep -v '^$' | awk -F'\t' 'NF != 3' || true)
+if [[ -z $malformed ]]; then
+    ok "every line has a directory, a remote name and a fetch URL, separated by tabs"
+else
+    no "lines that are not three tab-separated fields:"
+    printf '    %s\n' "$malformed"
+fi
+
+echo
+echo "--- $pass passed, $fail failed"
+[[ $fail -eq 0 ]]

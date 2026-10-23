@@ -25,6 +25,7 @@
 001-fsearch	origin	https://aur.archlinux.org/fsearch.git
 001-hardened_malloc	acrion	git@github.com:acrion/hardened_malloc_aur.git
 001-hardened_malloc	origin	https://aur.archlinux.org/hardened_malloc.git
+001-hunspell-rm	aur	https://aur.archlinux.org/hunspell-rm.git
 001-kalu	origin	https://aur.archlinux.org/kalu.git
 001-kora-yellow-icon-theme	origin	git@github.com:acrion/kora-yellow-icon-theme.git
 001-lightdm-settings	origin	https://aur.archlinux.org/lightdm-settings.git

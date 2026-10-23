@@ -26,6 +26,7 @@ set -euo pipefail
 # AUR packages maintained by Stefan. These keep an SSH push URL so that
 # uploading a package update still works once the AUR re-enables pushes.
 MAINTAINED_AUR_PACKAGES=(
+    hunspell-rm
     nexuslua
     zelph
     wayland-display-info

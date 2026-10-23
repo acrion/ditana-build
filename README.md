@@ -47,6 +47,7 @@ half days. That is the price of the guarantee, not a defect.
 | `bin/chrome-sandbox-check` | Finds packages whose sandbox helper for Chromium is not setuid root, which aborts on Ditana |
 | `bin/chrome-sandbox-check-test` | Controls for that, against real package archives |
 | `bin/setup-package-clones` | Creates the package clones with the correct remote layout |
+| `bin/setup-package-clones-test` | Controls for that: each AUR package maintained here is assigned a push URL, and each directory listed in the manifest carries a build-order prefix |
 | `bin/set-clone-mtimes` | Gives a fresh clone file times that reflect the age of its content |
 | `bin/setup-buildroot` | Prepares a host for chroot builds: chroot, its pacman.conf, the sudo rules |
 | `bin/export-signing-subkey` | Exports a signing subkey without its passphrase, for an unattended host |
