@@ -645,8 +645,8 @@ def dangerous_ref_names(names):
     refresh_vcs_pkgver runs makepkg on the *host*, outside the chroot, as the
     build user -- the one place where nothing else is contained.
 
-    Four packages reach pkgver through tag names today (niri-git,
-    niri-settings-git, wezterm-git, xdg-terminal-exec-git), so this is not a
+    Three packages reach pkgver through tag names today (niri-git,
+    niri-settings-git, xdg-terminal-exec-git), so this is not a
     hypothetical shape.
 
     >>> dangerous_ref_names(["v1.2.3", "26.09", "release_2026"])

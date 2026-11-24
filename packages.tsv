@@ -48,7 +48,6 @@
 001-wayland-display-info	origin	https://aur.archlinux.org/wayland-display-info.git
 001-wdisplays-persistent	origin	https://aur.archlinux.org/wdisplays-persistent.git
 001-wdisplays-persistent	upstream	https://aur.archlinux.org/wdisplays.git
-001-wezterm-git	origin	https://aur.archlinux.org/wezterm-git.git
 001-wf-msg-git	origin	https://aur.archlinux.org/wf-msg-git.git
 001-xdg-terminal-exec-git	origin	https://aur.archlinux.org/xdg-terminal-exec-git.git
 001-xfce-display-config-observer	origin	git@github.com:acrion/xfce-display-config-observer.git
