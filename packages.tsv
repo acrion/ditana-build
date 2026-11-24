@@ -54,6 +54,7 @@
 001-xfce-wallpaper-overlay	origin	git@github.com:acrion/xfce-wallpaper-overlay.git
 001-zelph	aur	https://aur.archlinux.org/zelph.git
 001-zfs-utils	origin	https://aur.archlinux.org/zfs-utils.git
+002-niri_window_buttons	origin	https://aur.archlinux.org/niri_window_buttons.git
 002-wayland-font-dpi	origin	git@github.com:acrion/wayland-font-dpi.git
 002-zfs-autosnap	origin	git@github.com:acrion/zfs-autosnap.git
 002-zfs-dkms	origin	https://aur.archlinux.org/zfs-dkms.git
