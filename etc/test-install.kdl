@@ -1,0 +1,46 @@
+// The answer file that drives the nightly test installation.
+//
+// A copy of examples/autoinstall-test-vm.kdl in ditana-installer, using an
+// alternate profile. That file installs the server profile, and a server does
+// not include a desktop: none of the desktop configuration from ditana-config
+// was installed during any test, even though every push to its main branch
+// immediately reaches latest, and latest is the configuration every
+// installation from a main medium downloads.
+//
+// It replaces the server installation rather than running in parallel with
+// it. Quick omits ZFS and the JDK, both of which the server profile installs.
+// ZFS is requested below. The JDK cannot be requested, as ditana-config
+// derives it from the profile, meaning this installation does not include it,
+// and no night tests it.
+//
+// Never install anything else with it. The password is 'ditana-test' and every
+// individual able to read this repository is aware of it. It must remain
+// public: this file is committed, the machine it installs is discarded at the
+// end of each run, and bin/test-install-in-qemu logs in using it.
+
+settings {
+    user-name "operator"
+    install-disk "vda"
+    bootloader-partition "new"
+    // Quick preselects all four desktop environments, ensuring that each one is
+    // installed and set up every night.
+    profile-quick #true
+    // Quick would opt for btrfs. ZFS is the choice for every other profile, and
+    // it is the one the nightly test must cover: its module is built by DKMS
+    // within the target, and ZFSBootMenu boots the result.
+    zfs-filesystem #true
+    // Quick leaves the JDK out, and this file is unable to request it: in
+    // ditana-config, install-java-jdk follows the rule NOT profile-quick,
+    // which overrides any answer, and the installer refuses an answer file
+    // where a rule has overridden an answer. This installation therefore
+    // excludes the JDK, and no night tests it.
+    timezone "Europe/Zurich"
+    locale "en_US"
+    keymap-layout "us"
+    keymap-variant ""
+    encrypt-root-partition #false
+}
+
+passwords {
+    user "$6$DitanaTest$WWWIHVdfhsgAR3ujTSdDYtEHdg5.WV7pvuzeRs8HVMIquH8KzkvsoLO9LRHpGJjRbvupnEbZqoX/HZYENNA.M/"
+}

@@ -34,8 +34,10 @@ HARNESS = os.path.join(HERE, "test-install-in-qemu")
 
 DEFAULT_PACKAGES = os.path.expanduser("~/packages")
 DEFAULT_ISO_GLOB = os.path.expanduser("~/ditana-installer/out/*.iso")
-DEFAULT_ANSWER_FILE = os.path.expanduser(
-    "~/ditana-installer/examples/autoinstall-test-vm.kdl")
+# The answer file is part of this test, not the installer, and resides next to
+# the harness that authenticates using its password: the two must align, and
+# bin/test-install-in-qemu-test checks that they do.
+DEFAULT_ANSWER_FILE = os.path.join(os.path.dirname(HERE), "etc", "test-install.kdl")
 DEFAULT_WORK_DIR = "/var/tmp/ditana-test-install"
 
 ISO_BLOCK = 2048
@@ -309,10 +311,12 @@ def main():
         return 1
 
     print(f"--- Testing run {run['file']} with {os.path.basename(iso)}")
-    # stdout is left alone so that the journal shows the run as it happens --
-    # this takes the better part of an hour, and a job that says nothing for
-    # that long is indistinguishable from a wedged one. Only stderr is
-    # captured, which is where the harness says what went wrong.
+    # stdout remains untouched so the journal shows the run in real time --
+    # this takes nearly thirty minutes, on the build host with the 0.9.4
+    # medium, 1311 seconds for the installation and an additional 55 until the
+    # installed system answered, and a job that says nothing during that span
+    # is impossible to tell apart from a wedged one. Only stderr is captured,
+    # which is where the harness says what went wrong.
     proc = subprocess.run([HARNESS, iso, args.answer_file, args.work_dir],
                           stderr=subprocess.PIPE, text=True)
     sys.stderr.write(proc.stderr)

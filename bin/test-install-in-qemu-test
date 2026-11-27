@@ -26,7 +26,15 @@ grep -q 'END banner-probe' <<<"$probe" ||
 
 WORK=$(mktemp -d) || { echo "FAIL: no temporary directory"; exit 1; }
 listener=""
-cleanup() { [[ -n $listener ]] && kill "$listener" 2>/dev/null; rm -rf "$WORK"; }
+sshd_pid=""
+cleanup() {
+    [[ -n $listener ]] && kill "$listener" 2>/dev/null
+    [[ -n $sshd_pid ]] && kill "$sshd_pid" 2>/dev/null
+    for guest in "$WORK"/run-*/guest; do
+        [[ -f $guest ]] && kill "$(cat "$guest")" 2>/dev/null
+    done
+    rm -rf "$WORK"
+}
 trap cleanup EXIT
 
 pass=0; fail=0
@@ -100,6 +108,811 @@ echo "nothing listening at all:"
 out=$(run_probe "$PORT" 6 2>"$WORK/err3")
 is "it gives up with no banner"  "$out" "banner=[]"
 is "and says nothing about the refusals" "$(cat "$WORK/err3")" "stderr still works"
+
+echo
+echo "the answer file the nightly test installs with:"
+login=$(sed -n '/^# --- BEGIN guest-login/,/^# --- END guest-login/p' "$HARNESS")
+[[ -n $login ]] ||
+    { echo "FAIL: the guest login markers are gone from $HARNESS"; exit 1; }
+grep -q 'END guest-login' <<<"$login" ||
+    { echo "FAIL: only half of the guest login could be lifted out"; exit 1; }
+
+# The account is established via the answer file and accessed by the harness,
+# with both components specified in different files. Changed on just one side,
+# the next night fails to log in and states solely that the password was refused
+# -- thus, the answer file referenced here is the one that ditana-test-install
+# uses to guide the guest, unless otherwise instructed.
+answer_file=$(python3 - "$HERE/ditana-test-install" <<'PY'
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("ditana_test_install", sys.argv[1])
+spec = importlib.util.spec_from_loader(loader.name, loader)
+module = importlib.util.module_from_spec(spec)
+loader.exec_module(module)
+print(module.DEFAULT_ANSWER_FILE)
+PY
+)
+
+#| The value the answer file assigns to the node $1: a string stripped of its
+#| quotation marks, or #true or #false. Only a line that holds the node and
+#| its value and nothing additional qualifies, so a node the file does not
+#| set gives nothing, and so does one followed by a comment. Every comparison
+#| below therefore fails instead of comparing nothing with nothing.
+answer() {
+    sed -n -E "s/^[[:space:]]*$1[[:space:]]+(\"([^\"]*)\"|(#true|#false))[[:space:]]*\$/\\2\\3/p" "$answer_file"
+}
+
+if [[ -f $answer_file ]]; then
+    user=$(answer user-name)
+    is "the harness logs in as the user the answer file creates" \
+       "$(bash -c "$login"$'\n''printf %s "$GUEST_USER"')" "$user"
+    # An empty hash was once accepted by this case: openssl had nothing to
+    # hash and printed nothing, and nothing is equivalent to nothing. Thus,
+    # the value must be a hash before being compared.
+    hash=$(answer user)
+    crypt='^\$[0-9a-z]+\$[^$]+\$[./0-9A-Za-z]+$'
+    if [[ ! $hash =~ $crypt ]]; then
+        no "and answers with the password the answer file's hash was made from: the answer file gives no hash this test can read, got [$hash]"
+    elif command -v openssl >/dev/null; then
+        IFS='$' read -r _ scheme salt _ <<<"$hash"
+        password=$(bash -c "WORK_DIR='$WORK'"$'\n'"$login"$'\n''write_askpass; "$WORK_DIR/askpass"')
+        is "and answers with the password the answer file's hash was made from" \
+           "$(openssl passwd -"$scheme" -salt "$salt" "$password")" "$hash"
+    else
+        printf '  skip openssl is not installed, so the password cannot be held against its hash\n'
+    fi
+    # Quick preselects all four desktops, which is the purpose of the test: the
+    # server profile had none installed, and none of ditana-config's desktop
+    # configuration was put to the test on any night.
+    is "it installs the Quick profile" "$(answer profile-quick)" "#true"
+    is "and no other profile" \
+       "$(grep -cE '^[[:space:]]*profile-[a-z-]+[[:space:]]+#true' "$answer_file")" "1"
+    # Quick, by itself, selects btrfs, while every other profile installs ZFS:
+    # the DKMS-built module and ZFSBootMenu.
+    is "it installs on ZFS" "$(answer zfs-filesystem)" "#true"
+    # Quick leaves the JDK out, and the answer file is unable to request it: in
+    # ditana-config, install-java-jdk follows the rule NOT profile-quick, which
+    # overrides any answer provided. Requested anyway, it made the installer
+    # reject the answer file: "install-java-jdk was answered True but ended up
+    # False, because its value follows: NOT profile-quick". Thus, this
+    # installation excludes the JDK, and no night tests it.
+    #
+    # Counted instead of processed via answer(), which gives nothing for a node
+    # followed by a comment, so a request accompanied by a remark would pass.
+    is "it does not ask for the JDK, which Quick cannot have" \
+       "$(grep -cE '^[[:space:]]*install-java-jdk[[:space:]]+#true' "$answer_file")" "0"
+else
+    no "the answer file ditana-test-install drives the guest with is there: $answer_file"
+fi
+
+echo
+echo "the login, against an sshd that is not a guest:"
+# What ssh does with the password is ssh's business, so this asks ssh directly
+# rather than using a stand-in: an sshd originating from this machine, executed
+# under this user's identity. It is unable to verify a password -- only root
+# has the permission to read /etc/shadow -- but it logs every password attempt
+# it receives, and the crucial point is whether a password is sent at all.
+SSHD_PORT=${DITANA_TEST_SSHD_PORT:-42223}
+SSHD=$(command -v sshd || true)
+
+#| Start an sshd on SSHD_PORT using a new host key, named $1.
+start_sshd() {
+    ssh-keygen -q -t ed25519 -N '' -f "$WORK/host-$1" >/dev/null || return 1
+    cat > "$WORK/sshd-$1.conf" <<EOF
+Port $SSHD_PORT
+ListenAddress 127.0.0.1
+HostKey $WORK/host-$1
+PidFile none
+UsePAM no
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+StrictModes no
+EOF
+    "$SSHD" -D -e -f "$WORK/sshd-$1.conf" 2>"$WORK/sshd-$1.log" &
+    sshd_pid=$!
+    for _ in $(seq 40); do
+        (exec 3<>/dev/tcp/127.0.0.1/"$SSHD_PORT") 2>/dev/null && return 0
+        sleep 0.1
+    done
+    return 1
+}
+stop_sshd() { kill "$sshd_pid" 2>/dev/null; wait "$sshd_pid" 2>/dev/null; sshd_pid=""; }
+
+#| Access the system through the lifted function, as the harness does: without
+#| a terminal and without a display for ssh to rely on, and from a work
+#| directory of its own for the night $1. The harness initiates each night with
+#| an empty one, and an askpass helper from an earlier case left behind would
+#| serve in place of the one in_guest must write.
+log_in() {
+    mkdir -p "$WORK/login-$1"
+    setsid -w env -u DISPLAY -u WAYLAND_DISPLAY bash -c "WORK_DIR='$WORK/login-$1'
+SSH_PORT=$SSHD_PORT
+$login
+in_guest true" </dev/null >/dev/null 2>&1
+}
+
+#| Whether the sshd named $1 received a password.
+sent_password() {
+    for _ in $(seq 20); do
+        grep -q 'Failed password for' "$WORK/sshd-$1.log" && return 0
+        sleep 0.1
+    done
+    return 1
+}
+
+if [[ -z $SSHD ]]; then
+    printf '  skip sshd is not installed, so there is nothing to log in to here\n'
+elif ! start_sshd tonight; then
+    stop_sshd
+    printf '  skip sshd would not start here: %s\n' "$(tail -n 1 "$WORK/sshd-tonight.log")"
+else
+    log_in tonight
+    stop_sshd
+    # SSH_ASKPASS_REQUIRE=force is the condition that enables this functionality
+    # in the absence of a terminal. Without it, ssh attempting to operate
+    # without a display tries to access /dev/tty, locates no such device, and
+    # sends nothing.
+    if sent_password tonight; then
+        ok "ssh sends the password with no terminal to type it into"
+    else
+        no "ssh sends the password with no terminal to type it into"
+    fi
+    # The name mentioned above undergoes comparison across two files, and
+    # this is the point at which it is used. An sshd that remains unaware of
+    # the user still records the identity for whom the password was
+    # intended, and ssh left to its own choice logs in as the user currently
+    # running it.
+    if [[ -n ${user:-} ]] &&
+       grep -qE "Failed password for (invalid user )?$user from" "$WORK/sshd-tonight.log"; then
+        ok "and for the user the answer file creates"
+    else
+        no "and for the user the answer file creates: $(grep -m 1 'Failed password for' "$WORK/sshd-tonight.log")"
+    fi
+
+    # Every installation produces its own host keys. With the key from the
+    # previous night recorded, ssh disables password authentication against the
+    # new key, so the second night of a harness maintaining known_hosts would
+    # be unable to log in.
+    if start_sshd next-night; then
+        log_in next-night
+        stop_sshd
+        if sent_password next-night; then
+            ok "and still does the next night, when the guest has new host keys"
+        else
+            no "and still does the next night, when the guest has new host keys"
+        fi
+    else
+        stop_sshd
+        no "a second sshd came up for the next night"
+    fi
+fi
+
+echo
+echo "what the installed system is asked, against a systemctl and a journalctl that are stand-ins:"
+asked=$(sed -n '/^# --- BEGIN guest-report/,/^# --- END guest-report/p' "$HARNESS")
+[[ -n $asked ]] ||
+    { echo "FAIL: the guest report markers are gone from $HARNESS"; exit 1; }
+grep -q 'END guest-report' <<<"$asked" ||
+    { echo "FAIL: only half of the guest report could be lifted out"; exit 1; }
+bash -c "$asked"$'\n''guest_report_script' > "$WORK/report.sh"
+
+# Each of their statements is defined externally, enabling one scenario to
+# cause one of them to fail. timeout is the real program and not a stand-in,
+# and a slow boot is one that completes, just as a genuine boot does -- only
+# after the time the report is prepared to wait.
+#
+# Both take the options provided by the report and reject all others, and both
+# respond in the way the real program answers to those options, producing as
+# many lines as it would. A stand-in that ignored its options and never said
+# more than a single line let the report miss every journal error, every second
+# unit, and the wait for the boot without any case detecting it.
+STUBS=$WORK/stubs
+mkdir -p "$STUBS"
+cat > "$STUBS/systemctl" <<'PY'
+#!/usr/bin/env python3
+import os, sys, time
+
+args = sys.argv[1:]
+known = {"is-system-running", "list-jobs", "--failed", "--wait", "--plain",
+         "--no-legend", "--no-pager"}
+if not args or set(args) - known:
+    sys.exit(f"systemctl stand-in cannot answer: {' '.join(args)}")
+env = os.environ.get
+legend = "--no-legend" not in args
+
+
+def say(line):
+    sys.stdout.buffer.write((line + "\n").encode())
+
+
+def listed(name):
+    return [line for line in env(name, "").split("\n") if line]
+
+
+if "is-system-running" in args:
+    # A boot that is still in progress is considered "starting", and only the
+    # --wait option waits for its end.
+    booting = float(env("STUB_BOOTING") or 0)
+    if booting and "--wait" not in args:
+        say("starting")
+        sys.exit(1)
+    time.sleep(booting)
+    state = env("STUB_STATE", "running")
+    say(state)
+    sys.exit(0 if state == "running" else 1)
+if "list-jobs" in args:
+    jobs = listed("STUB_JOBS")
+    if legend:
+        say("JOB UNIT TYPE STATE" if jobs else "No jobs running.")
+    for job in jobs:
+        say(job)
+    if legend and jobs:
+        say("")
+        say(f"{len(jobs)} jobs listed.")
+    sys.exit(0)
+if "--failed" in args:
+    units = listed("STUB_FAILED")
+    if legend:
+        say("  UNIT LOAD ACTIVE SUB DESCRIPTION")
+    for unit in units:
+        # Without --plain, a failed unit appears after a bullet.
+        say(unit if "--plain" in args else f"\u25cf {unit}")
+    if legend:
+        say("")
+        say(f"{len(units)} loaded units listed.")
+    sys.exit(int(env("STUB_FAILED_EXIT", "0")))
+sys.exit(f"systemctl stand-in cannot answer: {' '.join(args)}")
+PY
+cat > "$STUBS/journalctl" <<'PY'
+#!/usr/bin/env python3
+# The journal it reads: the kernel's first message unless STUB_KERNEL overrides
+# it, a systemd message logged by every boot, and STUB_ERRORS, one entry per
+# line exactly as journalctl -o json prints it.
+import json, os, sys
+
+args = sys.argv[1:]
+kernel = quiet = False
+output, priority, count = "short", None, None
+at = 0
+while at < len(args):
+    arg = args[at]
+    if arg == "-k":
+        kernel = True
+    elif arg == "-q":
+        quiet = True
+    elif arg in ("-b", "--no-pager"):
+        pass
+    elif arg in ("-o", "-p", "-n") and at + 1 < len(args):
+        at += 1
+        if arg == "-o":
+            output = args[at]
+        elif arg == "-p":
+            priority = args[at]
+        else:
+            count = int(args[at])
+    else:
+        sys.exit(f"journalctl stand-in does not know {arg}")
+    at += 1
+if output not in ("json", "cat", "short"):
+    sys.exit(f'Unknown output format "{output}"')
+env = os.environ.get
+
+
+def say(line):
+    sys.stdout.buffer.write((line + "\n").encode())
+
+
+entries = []
+first = env("STUB_KERNEL", "Linux version 6.12.60-1-lts")
+if first:
+    entry = {"_TRANSPORT": "kernel", "SYSLOG_IDENTIFIER": "kernel",
+             "PRIORITY": "5", "MESSAGE": first}
+    entries.append((json.dumps(entry), entry))
+if not kernel:
+    entry = {"_SYSTEMD_UNIT": "init.scope", "SYSLOG_IDENTIFIER": "systemd",
+             "PRIORITY": "6", "MESSAGE": "Startup finished in 14.512s."}
+    entries.append((json.dumps(entry), entry))
+    for line in env("STUB_ERRORS", "").split("\n"):
+        if line:
+            entries.append((line, json.loads(line)))
+if priority is not None:
+    levels = ["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"]
+    limit = levels.index(priority) if priority in levels else int(priority)
+    entries = [(line, entry) for line, entry in entries
+               if int(entry.get("PRIORITY", "3")) <= limit]
+if count is not None:
+    entries = entries[len(entries) - count:] if count else []
+for line, entry in entries:
+    if output == "json":
+        say(line)
+    elif output == "cat":
+        say(str(entry.get("MESSAGE")))
+    else:
+        say(f"Nov 24 23:05:01 ditana {entry.get('SYSLOG_IDENTIFIER')}: {entry.get('MESSAGE')}")
+if not entries and output == "short" and not quiet:
+    say("-- No entries --")
+sys.exit(0 if kernel else int(env("STUB_JOURNAL_EXIT", "0")))
+PY
+chmod +x "$STUBS/systemctl" "$STUBS/journalctl"
+
+# Ditana's sessions as a Quick installation leaves them, in the two directories
+# the login screen reads.
+SESSIONS=$WORK/sessions
+mkdir -p "$SESSIONS/wayland" "$SESSIONS/x"
+touch "$SESSIONS/wayland/cosmic-ditana.desktop" "$SESSIONS/wayland/niri-ditana.desktop" \
+      "$SESSIONS/wayland/wayfire-ditana.desktop" "$SESSIONS/x/xfce-ditana.desktop"
+
+#| The report, as the lifted script gives it, with these stand-ins, one second
+#| assigned to the boot and the sessions above. The arguments serve as
+#| configurations for the stand-ins.
+ask() { env PATH="$STUBS:$PATH" "$@" sh -s -- 1 "$SESSIONS/wayland" "$SESSIONS/x" < "$WORK/report.sh"; }
+
+# The stand-in's journal contains a message below an error, and a report that
+# requested more than errors would pass it along.
+is "a system that has finished, with nothing wrong, says that and nothing else" \
+   "$(ask)" $'begin\nstate running\nkernel-visible\nsession cosmic-ditana\nsession niri-ditana\nsession wayfire-ditana\nsession xfce-ditana\nend'
+# Without --plain, systemctl puts a bullet before each failed unit, and the
+# verdict would take the bullet for the unit's name.
+out=$(ask STUB_STATE=degraded STUB_FAILED=$'foo.service loaded failed failed Foo daemon\nbar.service loaded failed failed Bar daemon')
+is "every failed unit is passed on under its tag, as systemctl names it" \
+   "$(grep '^failed ' <<<"$out")" \
+   $'failed foo.service loaded failed failed Foo daemon\nfailed bar.service loaded failed failed Bar daemon'
+# A list that is empty, originating from a systemctl that did not execute,
+# represents the list of a clean system. It must be received as something
+# different.
+out=$(ask STUB_FAILED_EXIT=1)
+if grep -qx 'unreadable failed-units' <<<"$out"; then
+    ok "units that could not be listed are said to be, not reported as none"
+else
+    no "units that could not be listed are said to be, not reported as none: got $out"
+fi
+# Asked without --wait, a system still in the process of starting
+# immediately replies "starting", and the report would judge a boot that
+# had not yet concluded.
+is "a boot that is still under way is waited for" \
+   "$(ask STUB_BOOTING=0.3 | grep '^state ')" "state running"
+# sshd is active well before the boot process concludes, which is why the
+# report waits for it to conclude. A wait that has expired must indicate its
+# outcome, along with what the boot was still awaiting.
+out=$(ask STUB_BOOTING=5 STUB_JOBS=$'12 foo.service start running\n13 bar.service start waiting')
+if grep -qx 'state unsettled' <<<"$out"; then
+    ok "a boot that has not finished in time says so"
+else
+    no "a boot that has not finished in time says so: got $out"
+fi
+is "and everything it is still waiting for" "$(grep '^job ' <<<"$out")" \
+   $'job 12 foo.service start running\njob 13 bar.service start waiting'
+# Only the JSON format includes the unit, and only lines formatted as JSON are
+# forwarded: if any other format is requested, the report would drop every
+# error.
+waybar_entry='{"SYSLOG_IDENTIFIER":"waybar","MESSAGE":"x"}'
+bootctl_entry='{"SYSLOG_IDENTIFIER":"bootctl","_SYSTEMD_UNIT":"systemd-boot-random-seed.service","MESSAGE":"y"}'
+out=$(ask STUB_ERRORS="$waybar_entry"$'\n'"$bootctl_entry")
+is "every error in the journal is passed on whole, under its tag" \
+   "$(grep '^journal ' <<<"$out")" "journal $waybar_entry"$'\n'"journal $bootctl_entry"
+out=$(ask STUB_JOURNAL_EXIT=1)
+if grep -qx 'unreadable journal' <<<"$out"; then
+    ok "a journal that could not be read is said to be"
+else
+    no "a journal that could not be read is said to be: got $out"
+fi
+# A user not belonging to the groups authorized to read the system journal sees
+# an empty journal, which is the appearance of a clean boot. The kernel line is
+# the difference.
+out=$(ask STUB_KERNEL=)
+if grep -qx 'kernel-visible' <<<"$out"; then
+    no "a journal without kernel messages is not passed off as the system's: got $out"
+else
+    ok "a journal without kernel messages is not passed off as the system's"
+fi
+# A directory of sessions that is absent constitutes a desktop that is missing,
+# and the verdict says which one; the report continues onward.
+is "a session directory that is not there names no session" \
+   "$(env PATH="$STUBS:$PATH" sh -s -- 1 "$WORK/nothing" "$SESSIONS/x" < "$WORK/report.sh" | grep -E '^(session|end)')" \
+   $'session xfce-ditana\nend'
+# The report must say that the login succeeded before it begins waiting for the
+# boot, which may last several minutes. A connection that disconnected during
+# this wait would otherwise result in an empty report, and an empty report is
+# what a refused login leaves.
+first=$(env PATH="$STUBS:$PATH" STUB_BOOTING=10 sh -s -- 2 < "$WORK/report.sh" 2>/dev/null |
+        { IFS= read -r -t 1 line; printf '%s' "$line"; })
+is "the login is acknowledged before the boot is waited for" "$first" "begin"
+
+echo
+echo "what the verdict makes of what the installed system said:"
+judged=$(sed -n '/^# --- BEGIN guest-verdict/,/^# --- END guest-verdict/p' "$HARNESS")
+[[ -n $judged ]] ||
+    { echo "FAIL: the guest verdict markers are gone from $HARNESS"; exit 1; }
+grep -q 'END guest-verdict' <<<"$judged" ||
+    { echo "FAIL: only half of the guest verdict could be lifted out"; exit 1; }
+
+#| What the verdict that has been lifted states about the report $1. $2 and $3
+#| represent the exit status of ssh and its last line on stderr, those of a
+#| successful login unless otherwise specified. What it names on stderr is
+#| recorded into $WORK/named.
+complaints() {
+    printf '%s\n' "$1" > "$WORK/report"
+    bash -c "$judged"$'\n''GUEST_USER=operator BOOT_TIMEOUT=600
+guest_complaints "$@"' complaints "$WORK/report" "${2:-0}" "${3:-}" 2> "$WORK/named"
+}
+
+#| A report identical to the one the installed system provides: the login
+#| succeeded, followed by the lines given here, a session for each of the four
+#| desktops, and the end.
+sessions=("session cosmic-ditana" "session niri-ditana" "session wayfire-ditana" "session xfce-ditana")
+report() { printf '%s\n' begin "$@" "${sessions[@]}" end; }
+
+retbleed='{"SYSLOG_IDENTIFIER":"kernel","MESSAGE":"RETBleed: WARNING: Spectre v2 mitigation leaves CPU vulnerable to RETBleed attacks, data leaks possible!"}'
+retbleed_and_more='{"SYSLOG_IDENTIFIER":"kernel","MESSAGE":"RETBleed: WARNING: Spectre v2 mitigation leaves CPU vulnerable to RETBleed attacks, data leaks possible! Unrelated."}'
+waybar='{"SYSLOG_IDENTIFIER":"waybar","MESSAGE":"Unable to connect to the display"}'
+
+is "a system that has finished and reports nothing is clean" \
+   "$(complaints "$(report "state running" kernel-visible)")" ""
+# The single entry listed today, in the form that journalctl provides.
+is "the kernel's RETBleed warning is the noise it is listed as" \
+   "$(complaints "$(report "state running" kernel-visible "journal $retbleed")")" ""
+# Matched against the entire entry rather than just its start, or else an
+# entry on the list would conceal any other content logged on the same
+# line.
+is "an entry that only begins like the noise is not taken for it" \
+   "$(complaints "$(report "state running" kernel-visible "journal $retbleed_and_more")")" \
+   "its journal holds 1 error: kernel: RETBleed: WARNING: Spectre v2 mitigation leaves CPU vulnerable to RETBleed attacks, data leaks possible! Unrelated."
+is "a failed unit fails the run, by name" \
+   "$(complaints "$(report "state degraded" "failed foo.service loaded failed failed Foo daemon" kernel-visible)")" \
+   "1 unit failed: foo.service"
+is "an error in the journal fails the run, with who logged it" \
+   "$(complaints "$(report "state running" kernel-visible "journal $waybar")")" \
+   "its journal holds 1 error: waybar: Unable to connect to the display"
+# The program by itself does not indicate the origin of an error. During the
+# first Quick installation, the /RAMDisk error reported "systemd-tmpfiles:
+# Failed to create symlink", and nothing within it said that the greeter's
+# user manager had logged it.
+is "and with the unit it came from" \
+   "$(complaints "$(report "state running" kernel-visible 'journal {"SYSLOG_IDENTIFIER":"systemd-tmpfiles","_SYSTEMD_UNIT":"user@961.service","MESSAGE":"Failed to create directory '\''/Downloads'\'': Permission denied"}')")" \
+   "its journal holds 1 error: systemd-tmpfiles (user@961.service): Failed to create directory '/Downloads': Permission denied"
+# Only one line, as the detail of the verdict corresponds to the last line
+# the harness writes to stderr. A second line would leave only the journal
+# in the record and lose the units.
+out=$(complaints "$(report "state degraded" "failed foo.service loaded failed failed Foo daemon" kernel-visible "journal $waybar" "journal $waybar")")
+is "two kinds of trouble at once still make one line" "$(wc -l <<<"$out")" "1"
+is "and name both, the units first" "$out" \
+   "1 unit failed: foo.service; its journal holds 2 errors: waybar: Unable to connect to the display | waybar: Unable to connect to the display"
+is "a message journald keeps as bytes is read, not dropped" \
+   "$(complaints "$(report "state running" kernel-visible 'journal {"SYSLOG_IDENTIFIER":"x","MESSAGE":[104,105]}')")" \
+   "its journal holds 1 error: x: hi"
+is "a message over several lines comes out on one" \
+   "$(complaints "$(report "state running" kernel-visible 'journal {"SYSLOG_IDENTIFIER":"x","MESSAGE":"first\nsecond"}')")" \
+   "its journal holds 1 error: x: first second"
+# journalctl -o json gives a field an entry contains multiple times as a list
+# comprising its values, each either a string or a list of bytes. Read as a
+# single list of bytes, this broke the whole verdict, and the run failed with
+# "could not be judged" and without any of its errors.
+is "a field with several values does not cost the other errors" \
+   "$(complaints "$(report "state running" kernel-visible 'journal {"SYSLOG_IDENTIFIER":"x","MESSAGE":["first","second"]}' "journal $waybar")")" \
+   "its journal holds 2 errors: x: first / second | waybar: Unable to connect to the display"
+is "and neither does one whose values are bytes" \
+   "$(complaints "$(report "state running" kernel-visible 'journal {"SYSLOG_IDENTIFIER":["x","y"],"MESSAGE":[[104,105],[255]]}' "journal $waybar")")" \
+   $'its journal holds 2 errors: x / y: hi / \xef\xbf\xbd | waybar: Unable to connect to the display'
+# Bytes that are not UTF-8 emerge as the replacement character, which an output
+# in a different encoding also cannot convey.
+is "a message that is not UTF-8 is judged in any encoding" \
+   "$(PYTHONIOENCODING=ascii complaints "$(report "state running" kernel-visible 'journal {"SYSLOG_IDENTIFIER":"x","MESSAGE":[104,105,255]}')")" \
+   "its journal holds 1 error: x: hi?"
+is "an entry that is not one is a journal that could not be read" \
+   "$(complaints "$(report "state running" kernel-visible 'journal {"MESSAGE":')")" \
+   "its journal could not be read"
+# A check that could not be carried out is not a check that passed.
+is "a journal that shows the test user no kernel messages cannot vouch for itself" \
+   "$(complaints "$(report "state running")")" \
+   "its journal shows operator no kernel messages, so whether it holds errors cannot be told"
+is "units that could not be listed are a complaint, not an empty list" \
+   "$(complaints "$(report "state running" "unreadable failed-units" kernel-visible)")" \
+   "its failed units could not be listed"
+is "a journal that could not be read is one too" \
+   "$(complaints "$(report "state running" "unreadable journal")")" \
+   "its journal could not be read"
+is "a boot that had not finished is not judged as one that had" \
+   "$(complaints "$(report "state unsettled" "job 12 foo.service start running" kernel-visible)")" \
+   "it had not finished starting 600s after it was switched on, still waiting for foo.service"
+is "a state that is neither running nor degraded is named" \
+   "$(complaints "$(report "state maintenance" kernel-visible)")" \
+   "it gives its state as maintenance"
+is "a report that broke off is not a clean one" \
+   "$(complaints $'begin\nstate running\nkernel-visible')" \
+   "the connection broke off before it had said everything"
+# ssh terminates with 255 in response to its own failures, and a connection
+# that terminates unexpectedly is among them. That is not equivalent to a
+# login that was refused.
+is "a connection that dropped after the login is not called a refused login" \
+   "$(complaints $'begin\nstate running\nkernel-visible' 255 "Connection to 127.0.0.1 closed by remote host.")" \
+   "the connection broke off before it had said everything"
+# The same holds while the report continues to await the boot's conclusion and
+# has yet to make any statement regarding the system: what it said first was
+# that the login succeeded.
+is "nor is one that dropped while the boot was still being waited for" \
+   "$(complaints begin 255 "Connection to 127.0.0.1 closed by remote host.")" \
+   "the connection broke off before it had said everything"
+is "a refused login says what ssh said" \
+   "$(complaints "" 255 "operator@127.0.0.1: Permission denied (password).")" \
+   "operator could not log in: operator@127.0.0.1: Permission denied (password)."
+is "what a login shell prints by itself is passed over" \
+   "$(complaints "Welcome to Ditana"$'\n'"$(report "state running" kernel-visible)")" ""
+# niri disappears without any failure occurring: the installer omits it when
+# no GPU fit for Wayland is detected. A desktop that is missing must instead
+# cause the run to fail.
+is "a desktop that is missing fails the run, by name" \
+   "$(sessions=("session cosmic-ditana" "session wayfire-ditana" "session xfce-ditana")
+      complaints "$(report "state running" kernel-visible)")" \
+   "1 desktop is not installed: niri"
+is "and so does a login screen that offers no session at all" \
+   "$(sessions=(); complaints "$(report "state running" kernel-visible)")" \
+   "4 desktops are not installed: cosmic, niri, wayfire, xfce"
+# A report that terminated prematurely before reaching the sessions
+# conveys no information regarding them, and the run fails solely due to
+# the break.
+is "a report that broke off is not taken for missing desktops" \
+   "$(complaints $'begin\nstate running\nkernel-visible')" \
+   "the connection broke off before it had said everything"
+# A pattern introduced into the list that does not constitute a valid
+# expression breaks the judgement, and a judgement that broke must cause the
+# run to fail, not let it pass.
+report "state running" kernel-visible "journal $waybar" > "$WORK/report"
+out=$(bash -c "$judged"$'\n''GUEST_USER=operator BOOT_TIMEOUT=600 VM_NOISE=("kernel: (")
+guest_complaints "$1" 0 ""' complaints "$WORK/report" 2>/dev/null)
+is "a noise list that cannot be applied fails the run instead of passing it" "$out" \
+   "what it reported about itself could not be judged"
+out=$(bash -c "$judged"$'\n''GUEST_USER=operator BOOT_TIMEOUT=600 KNOWN_FAILURES=("bootctl (")
+guest_complaints "$1" 0 ""' complaints "$WORK/report" 2>/dev/null)
+is "and so does a list of known failures that cannot be applied" "$out" \
+   "what it reported about itself could not be judged"
+
+echo
+echo "what the verdict does with the failures it knows:"
+# The three errors encountered during the first Quick installation on ZFS, as
+# reported by its journal, along with the noise logged during the process.
+# Each constitutes a real issue, fixed elsewhere, and remains listed as known
+# until the fix arrives.
+read -r trial_retbleed <<'JSON'
+{"_TRANSPORT":"kernel","SYSLOG_IDENTIFIER":"kernel","PRIORITY":"3","MESSAGE":"RETBleed: WARNING: Spectre v2 mitigation leaves CPU vulnerable to RETBleed attacks, data leaks possible!"}
+JSON
+read -r trial_mount_point <<'JSON'
+{"_SYSTEMD_UNIT":"systemd-boot-random-seed.service","_COMM":"bootctl","_EXE":"/usr/bin/bootctl","SYSLOG_IDENTIFIER":"bootctl","PRIORITY":"3","MESSAGE":" Mount point '/boot/efi' which backs the random seed file is world accessible, which is a security hole! "}
+JSON
+read -r trial_seed_file <<'JSON'
+{"_SYSTEMD_UNIT":"systemd-boot-random-seed.service","_COMM":"bootctl","_EXE":"/usr/bin/bootctl","SYSLOG_IDENTIFIER":"bootctl","PRIORITY":"3","MESSAGE":"Random seed file '/boot/efi/loader/random-seed' is world accessible, which is a security hole!"}
+JSON
+read -r trial_ramdisk <<'JSON'
+{"_SYSTEMD_UNIT":"user@961.service","_SYSTEMD_USER_UNIT":"systemd-tmpfiles-setup.service","_COMM":"systemd-tmpfile","SYSLOG_IDENTIFIER":"systemd-tmpfiles","PRIORITY":"3","MESSAGE":"Failed to create symlink '/RAMDisk': Permission denied"}
+JSON
+trial=$(report "state running" kernel-visible "journal $trial_retbleed" "journal $trial_mount_point" \
+               "journal $trial_seed_file" "journal $trial_ramdisk")
+is "they let the run pass" "$(complaints "$trial")" ""
+is "but every run names each of them" "$(cat "$WORK/named")" \
+"A known failure, let pass: bootctl (systemd-boot-random-seed.service): Mount point '/boot/efi' which backs the random seed file is world accessible, which is a security hole!
+A known failure, let pass: bootctl (systemd-boot-random-seed.service): Random seed file '/boot/efi/loader/random-seed' is world accessible, which is a security hole!
+A known failure, let pass: systemd-tmpfiles (user@961.service): Failed to create symlink '/RAMDisk': Permission denied"
+# Whether an entry can be removed is told by the runs that no longer see it, so
+# a run names those as well.
+complaints "$(report "state running" kernel-visible "journal $trial_seed_file")" >/dev/null
+is "and names those it did not see" "$(grep -c 'did not see' "$WORK/named")" "2"
+# The user ID assigned to the greeter is whatever the installation process
+# allocated: 961 during the trial run's setup, 941 on a different Ditana system.
+is "the greeter's user manager is known whatever its user ID" \
+   "$(complaints "$(report "state running" kernel-visible "journal ${trial_ramdisk/user@961/user@941}")")" ""
+# Matched against the whole entry, as the noise is, ensuring that a known
+# failure cannot hide another error that only begins like it.
+is "a known failure does not hide another error that begins like it" \
+   "$(complaints "$(report "state running" kernel-visible "journal ${trial_ramdisk/Permission denied/Permission denied, and more}")")" \
+   "its journal holds 1 error: systemd-tmpfiles (user@961.service): Failed to create symlink '/RAMDisk': Permission denied, and more"
+# A journal that was unable to be read cannot say what it did not contain.
+complaints "$(report "state running" "unreadable journal")" >/dev/null
+is "a journal that could not be read names no known failure" "$(cat "$WORK/named")" ""
+
+echo
+echo "what happens once the installed system has answered, against a guest that is a stand-in:"
+stopped=$(sed -n '/^# --- BEGIN guest-stop/,/^# --- END guest-stop/p' "$HARNESS")
+[[ -n $stopped ]] ||
+    { echo "FAIL: the guest stop markers are gone from $HARNESS"; exit 1; }
+grep -q 'END guest-stop' <<<"$stopped" ||
+    { echo "FAIL: only half of the guest stop could be lifted out"; exit 1; }
+checked=$(sed -n '/^# --- BEGIN guest-check/,/^# --- END guest-check/p' "$HARNESS")
+[[ -n $checked ]] ||
+    { echo "FAIL: the guest check markers are gone from $HARNESS"; exit 1; }
+grep -q 'END guest-check' <<<"$checked" ||
+    { echo "FAIL: only half of the guest check could be lifted out"; exit 1; }
+helpers=$(grep -E '^(die|record)\(\) \{' "$HARNESS")
+[[ $(wc -l <<<"$helpers") -eq 2 ]] ||
+    { echo "FAIL: die and record could not be lifted out of $HARNESS"; exit 1; }
+
+# The ssh program, and the guest located behind it: the options and
+# destination are skipped, and the command executes here, with the stand-ins
+# positioned alongside it. Much like ssh, it terminates with 255 when a
+# guest would refuse the login -- either due to no password being available,
+# or for as many first attempts as STUB_REFUSALS asks -- and a connection
+# terminates following the line designated by STUB_BREAK_AFTER.
+cat > "$STUBS/ssh" <<'SH'
+#!/bin/sh
+while [ $# -gt 0 ]; do
+    case $1 in
+        -F|-o|-p) shift 2 ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
+destination=$1
+shift
+attempt=$(( $(cat "$STUB_RUN/attempts" 2>/dev/null || echo 0) + 1 ))
+echo "$attempt" > "$STUB_RUN/attempts"
+if [ "$SSH_ASKPASS_REQUIRE" != force ] || [ ! -x "$SSH_ASKPASS" ] ||
+   [ "$attempt" -le "${STUB_REFUSALS:-0}" ]; then
+    echo "$destination: Permission denied (password)." >&2
+    exit 255
+fi
+if [ -n "$STUB_BREAK_AFTER" ]; then
+    "$@" | sed "/^$STUB_BREAK_AFTER\$/q"
+    echo "Connection to 127.0.0.1 closed by remote host." >&2
+    exit 255
+fi
+exec "$@"
+SH
+chmod +x "$STUBS/ssh"
+
+#| Execute the sequence following the banner probe as the harness runs it,
+#| under set -e, with the lifted blocks preceding it and a guest functioning
+#| as a stand-in: a process that says on stderr that it was shut down, just as
+#| QEMU does. $1 names the run. The arguments after it configure the
+#| stand-ins, and BANNER, PROGRESS, and BOOT_TIMEOUT may substitute for what
+#| the harness would have at that point. The run leaves its output, its exit
+#| status, the PID of its guest, and whether that guest was still running at
+#| each screenshot within $WORK/run-$1.
+#|
+#| A run with $2 set to "background" is initiated independently and left
+#| running, functioning as a standalone process group; its pid is located in
+#| $WORK/run-$1/harness.
+after_banner() {
+    local run=$WORK/run-$1 background=""
+    shift
+    [[ ${1:-} == background ]] && { background=1; shift; }
+    mkdir -p "$run/work"
+    cat > "$run/script" <<EOF
+set -euo pipefail
+$helpers
+screendump() {
+    if kill -0 "\$boot_pid" 2>/dev/null; then echo running; else echo gone; fi >> "$run/screens"
+}
+WORK_DIR=$run/work
+PROGRESS=\${PROGRESS:-$run/work/progress}
+DISK=$run/work/root.qcow2 LOG=$run/work/qemu.log BOOT_LOG=$run/work/qemu-boot.log
+SSH_PORT=2222
+BOOT_TIMEOUT=\${BOOT_TIMEOUT:-5}
+boot_started=\$SECONDS
+deadline=\$((SECONDS + BOOT_TIMEOUT))
+banner=\${BANNER-\$'SSH-2.0-OpenSSH_10.6\r'}
+$login
+LOGIN_RETRY=1
+$asked
+SESSION_DIRS=("$SESSIONS/wayland" "$SESSIONS/x")
+$judged
+python3 -c '
+import signal, sys, time
+def terminated(*_):
+    sys.stderr.write("qemu-system-x86_64: terminating on signal 15\n")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, terminated)
+time.sleep(300)
+' &
+boot_pid=\$!
+echo "\$boot_pid" > "$run/guest"
+$stopped
+$checked
+EOF
+    if [[ -n $background ]]; then
+        env PATH="$STUBS:$PATH" STUB_RUN="$run" "$@" \
+            setsid bash "$run/script" > "$run/out" 2> "$run/err" &
+        echo $! > "$run/harness"
+        return
+    fi
+    env PATH="$STUBS:$PATH" STUB_RUN="$run" "$@" \
+        bash "$run/script" > "$run/out" 2> "$run/err"
+    echo $? > "$run/status"
+}
+
+#| Whether the guest of run $1 has disappeared. One that has not is stopped
+#| here, so that it does not persist beyond the case that found it.
+guest_gone() {
+    local pid
+    pid=$(cat "$WORK/run-$1/guest" 2>/dev/null) || return 1
+    if kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null
+        return 1
+    fi
+}
+
+#| What the run $1 left: its exit status, the last line it wrote to stderr --
+#| the detail of the verdict -- and its screenshots.
+status_of() { cat "$WORK/run-$1/status"; }
+detail_of() { tail -n 1 "$WORK/run-$1/err"; }
+screens_of() { cat "$WORK/run-$1/screens" 2>/dev/null; }
+
+after_banner clean
+is "a clean system passes the run" "$(status_of clean)" "0"
+if guest_gone clean; then ok "and is stopped"; else no "and is stopped"; fi
+is "after the progress says it booted" \
+   "$(grep -c -e '^stage booted$' -e '^boot-seconds [0-9]*$' "$WORK/run-clean/work/progress")" "2"
+is "and the known failures are named in its output" \
+   "$(grep -c '^A known failure' "$WORK/run-clean/err")" "3"
+
+after_banner failed STUB_STATE=degraded STUB_FAILED="foo.service loaded failed failed Foo daemon"
+# The step from a complaint to a failed run is the die following the verdict. It
+# resided outside every block, and nothing examined whether a run containing
+# complaints fails.
+is "a system with a complaint fails the run" "$(status_of failed)" "1"
+is "and says why on the last line of stderr" "$(detail_of failed)" \
+   "The installed system came up, but 1 unit failed: foo.service."
+is "with its screen captured while it was still running" "$(screens_of failed)" "running"
+if guest_gone failed; then ok "and is stopped"; else no "and is stopped"; fi
+
+# A write operation that fails under set -e ends the script at the location
+# where it happens. Between the record of the boot and the kill, this left
+# QEMU running, together with the maintenance lock it inherits.
+after_banner unwritable PROGRESS=/dev/full
+if guest_gone unwritable; then
+    ok "a write that fails after the boot leaves no guest running"
+else
+    no "a write that fails after the boot leaves no guest running"
+fi
+is "and the run says that it stopped one" "$(detail_of unwritable)" \
+   "The harness stopped (exit status 1) while the installed system was still running, and stopped that too."
+
+# Being shut down while waiting for the installed system is a way out of
+# the run as well.
+after_banner terminated background STUB_BOOTING=4 BOOT_TIMEOUT=10
+for _ in $(seq 50); do
+    grep -qs '^stage booted$' "$WORK/run-terminated/work/progress" && break
+    sleep 0.1
+done
+sleep 0.3
+harness=$(cat "$WORK/run-terminated/harness")
+kill -TERM "$harness" 2>/dev/null
+wait "$harness" 2>/dev/null
+if guest_gone terminated; then
+    ok "a harness that is terminated leaves no guest running"
+else
+    no "a harness that is terminated leaves no guest running"
+fi
+kill -TERM -- "-$harness" 2>/dev/null
+
+# Until systemd-user-sessions has executed, PAM rejects all, using the words
+# of an incorrect password. A rejection immediately following the banner is
+# retried.
+after_banner refused-twice STUB_REFUSALS=2
+is "a login that is refused at first is tried again" "$(cat "$WORK/run-refused-twice/attempts")" "3"
+is "and the run passes once it goes through" "$(status_of refused-twice)" "0"
+
+started=$SECONDS
+after_banner refused STUB_REFUSALS=99 BOOT_TIMEOUT=3
+took=$((SECONDS - started))
+is "a login refused until the boot's deadline fails the run with what ssh said" "$(detail_of refused)" \
+   "The installed system came up, but operator could not log in: operator@127.0.0.1: Permission denied (password)."
+if (( $(cat "$WORK/run-refused/attempts") > 1 && took <= 3 + 2 )); then
+    ok "after trying until the deadline and no longer"
+else
+    no "after trying until the deadline and no longer: $(cat "$WORK/run-refused/attempts") attempts in ${took}s"
+fi
+
+# The login succeeded, so attempting once more would merely conceal the issue
+# that broke.
+after_banner broken STUB_BREAK_AFTER=begin
+is "a connection that breaks off once the login went through is not called a refused login" \
+   "$(detail_of broken)" \
+   "The installed system came up, but the connection broke off before it had said everything."
+is "and is not tried again" "$(cat "$WORK/run-broken/attempts")" "1"
+
+after_banner silent BANNER=
+is "a system that never answered fails the run" "$(detail_of silent)" \
+   "The installed system did not answer on port 22 within 5s. It was installed, but it does not come up."
+is "before it is recorded as booted" "$(cat "$WORK/run-silent/work/progress" 2>/dev/null | grep -c '^stage booted$')" "0"
+is "with its screen captured while it was still running" "$(screens_of silent)" "running"
+if guest_gone silent; then ok "and is stopped"; else no "and is stopped"; fi
 
 echo "what the harness reads out of the serial log:"
 abort=$(sed -n '/^# --- BEGIN autoinstall-abort/,/^# --- END autoinstall-abort/p' "$HARNESS")
@@ -232,6 +1045,48 @@ if command -v qemu-io >/dev/null; then
     fi
 else
     printf '  skip qemu-io is not installed, so a written image cannot be made here\n'
+fi
+
+echo
+echo "the machine every guest is:"
+gpu=$(sed -n '/^# --- BEGIN guest-gpu/,/^# --- END guest-gpu/p' "$HARNESS")
+[[ -n $gpu ]] ||
+    { echo "FAIL: the guest GPU markers are gone from $HARNESS"; exit 1; }
+grep -q 'END guest-gpu' <<<"$gpu" ||
+    { echo "FAIL: only half of the guest GPU could be lifted out"; exit 1; }
+# Without a render node, the installer excludes niri, and no failure occurs:
+# the nightly test simply ceases to include it. Thus, the card is pinned down
+# here, and so is the fact that every guest has it -- a guest started without
+# it is a different machine from those others.
+is "the guest's graphics card is a virtio GPU" \
+   "$(bash -c "$gpu"$'\n''printf %s "${GUEST_GPU[*]}"')" "-vga none -device virtio-vga"
+invocations=$(grep -c '^qemu-system-x86_64 \\$' "$HARNESS")
+with_gpu=$(awk '/^qemu-system-x86_64 \\$/      { inside = 1; has = 0 }
+                inside && /"\$\{GUEST_GPU\[@\]\}"/ { has = 1 }
+                inside && / &$/                 { if (has) n++; inside = 0 }
+                END                             { print n + 0 }' "$HARNESS")
+if (( invocations == 0 )); then
+    no "every guest the harness starts has it: no guest could be found to look at"
+else
+    is "and every guest the harness starts has it" \
+       "$with_gpu of $invocations" "$invocations of $invocations"
+fi
+
+echo
+echo "what the README says about the harness:"
+# A run that terminates logs the stage it reached, the dashboard shows that
+# word, and the README is where it is explained. checking-medium was missing
+# there.
+stages=$(sed -n 's/^record stage \([a-z-]*\)$/\1/p' "$HARNESS")
+listed=$(grep -F 'records how far it got' "$HERE/../README.md")
+unlisted=""
+for stage in $stages; do
+    [[ $listed == *"\`$stage\`"* ]] || unlisted+=" $stage"
+done
+if [[ -z $stages ]]; then
+    no "the README lists every stage the harness records: no stage could be found in $HARNESS"
+else
+    is "the README lists every stage the harness records" "${unlisted# }" ""
 fi
 
 echo

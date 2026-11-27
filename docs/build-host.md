@@ -10,7 +10,7 @@ A build host is not a checkout. Beside this repository it carries a package tree
 
 ## Packages the host needs
 
-    pacman -S --needed devtools pacman-contrib git rsync \
+    pacman -S --needed devtools pacman-contrib git rsync openssh \
                        qemu-base edk2-ovmf mtools imagemagick
 
 `devtools` supplies `mkarchroot`, `arch-nspawn` and `makechrootpkg`, and `pacman-contrib` supplies `repo-add`; without these `setup-buildroot` halts prior to doing anything. The remainder is part of the test installation and is required solely on a host that carries out one. `rakudo-bin` and `zef` are needed only to build an installation medium on this host.

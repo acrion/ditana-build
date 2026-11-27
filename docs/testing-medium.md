@@ -33,6 +33,6 @@ ditana-test-install reads the three properties out of the medium itself before i
 
 The two files that settle the last two properties reside within the rootfs image, and the rootfs image is contained within the ISO. Neither is unpacked: xorriso reports the block where the image begins, and unsquashfs reads a filesystem at an offset, so the data retrieved is a few kilobytes from a 1.9 GB file.
 
-Testing a medium that is none of this stays possible by hand: test-install-in-qemu takes an ISO, an answer file and a working directory, and asks nothing about what it was handed. What it will not do is write a verdict into a run record, and that is what the refusal is about.
+Testing a medium that is none of this remains feasible manually: test-install-in-qemu accepts an ISO, an answer file, and a working directory, and demands nothing regarding the medium. The answer file is a different concern. The harness logs in using a fixed account, `operator` with the password `ditana-test`, and expects the four desktops that Quick installs; thus, an answer file that establishes a different account or leaves a desktop out causes a failure at `booted`. What the harness will not do is write a verdict into a run record, and that is the essence of the refusal.
 
 The decisions are doctested beside the code. The reading is exercised by ditana-test-install-test, against media it builds itself.

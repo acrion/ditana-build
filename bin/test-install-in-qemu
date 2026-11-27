@@ -23,10 +23,14 @@
 # a package that will not install -- leaves the guest sitting there until the
 # deadline.
 #
-# The second is that what was installed comes up. An installation can write
-# every file correctly and still produce a machine that never boots, and that
-# is exactly the kind of ISO nobody wants released. So the disk is booted on
-# its own afterwards and has to answer on port 22.
+# The second is that the installed system comes up. An installation may write
+# every file correctly yet still result in a machine that never boots, and that
+# is exactly the kind of ISO nobody wishes to release. Thus, the disk is booted
+# independently afterwards and must respond on port 22. Next, the harness logs
+# in, and the system must report no failed unit and no error in the journal of
+# that boot beyond what every virtual machine normally logs and the failures
+# known to be fixed elsewhere, and it must offer every desktop the answer file
+# installs.
 
 set -euo pipefail
 
@@ -45,11 +49,13 @@ WORK_DIR=${3:-/var/tmp/ditana-test-install}
 # maintenance lock all day. A run that hits this is a failure either way: the
 # question is only how long it takes to find out.
 #
-# The measured figure on the build VM -- two of its four cores, a domestic
-# link -- is a little under an hour for a server profile: 4.6 GB fetched, a
-# ZFS pool created, the ZFS module built by DKMS inside the target. An hour
-# was therefore the wrong ceiling, being also the expected duration. This is
-# half again as much.
+# The observed result on the build VM -- utilizing two of its four cores and
+# a household internet connection -- is 1311 seconds for a Quick installation
+# on ZFS using the 0.9.4 medium: four desktops fetched and installed, a ZFS
+# pool set up, and the ZFS module built by DKMS within the target
+# environment. The upper limit is approximately four times that duration. It
+# was established when the test installed the server profile, which took
+# slightly less than an hour.
 TIMEOUT=${DITANA_TEST_INSTALL_TIMEOUT:-5400}
 # How long the medium is watched on its own, with nothing attached that could
 # answer for a person. Long enough for it to boot and for an installation that
@@ -59,7 +65,7 @@ MEDIUM_TIMEOUT=${DITANA_TEST_MEDIUM_TIMEOUT:-180}
 DISK_SIZE=${DITANA_TEST_INSTALL_DISK:-64G}
 MEMORY=${DITANA_TEST_INSTALL_MEMORY:-4G}
 
-for tool in qemu-system-x86_64 qemu-img mkfs.fat mcopy; do
+for tool in qemu-system-x86_64 qemu-img mkfs.fat mcopy ssh; do
     command -v "$tool" >/dev/null || die "$tool is missing"
 done
 
@@ -87,6 +93,20 @@ done
 OVMF_VARS_TEMPLATE=${OVMF_CODE%CODE*}VARS${OVMF_CODE#*CODE}
 [[ -f $OVMF_VARS_TEMPLATE ]] || die "$OVMF_VARS_TEMPLATE is missing beside $OVMF_CODE"
 
+# --- BEGIN guest-gpu ---------------------------------------------------------
+# Lifted by bin/test-install-in-qemu-test, which cuts between BEGIN and END.
+#
+#| The graphics card of each guest this starts, the medium and the installed
+#| system in equal measure.
+#|
+#| QEMU's standard VGA offers no render node, and without one the installer
+#| finds no GPU suitable for a Wayland compositor: has-wayland-compatible-gpu is
+#| false, and niri is never installed. Nothing fails during this occurrence --
+#| the test simply ceases to include niri. virtio-vga does provide a render
+#| node, and the virtio_gpu driver behind it is one the installer recognizes.
+GUEST_GPU=(-vga none -device virtio-vga)
+# --- END guest-gpu -----------------------------------------------------------
+
 rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR"
 
@@ -106,12 +126,15 @@ PROGRESS=$WORK_DIR/progress
 #                      whether it installs without being asked
 #     installing       the medium is running; nothing has been installed yet
 #     installed        the installer reached its final reboot
-#     booted           the installed system answered on port 22, which is a pass
+#     booted           the installed system answered on port 22; the run
+#                      passes if, logged into, it reports nothing wrong
 #
 # The distinction is the whole value of the second half of this script: an
 # installation that writes every file correctly and then does not come up
 # fails at `installed`, and "it does not boot" is a different bug report from
-# "it does not install".
+# "it does not install". One that comes up with a unit in a failed state, or
+# with an error recorded in its journal, fails at `booted`, and that
+# represents a third kind.
 record() { printf '%s %s\n' "$1" "$2" >> "$PROGRESS"; }
 
 # The serial log holds the firmware and the boot menu and then falls silent:
@@ -219,6 +242,346 @@ autoinstall_abort() {
 }
 # --- END autoinstall-abort ---------------------------------------------------
 
+# --- BEGIN guest-login -------------------------------------------------------
+# Lifted by bin/test-install-in-qemu-test, which cuts between BEGIN and END.
+#
+#| The account created by the answer file, along with its password. The
+#| password is openly available and must be: the answer file is
+#| committed, and states this explicitly.
+GUEST_USER=operator
+GUEST_PASSWORD=ditana-test
+
+#| The program that ssh requests the password from, stored within the work
+#| directory.
+write_askpass() {
+    cat > "$WORK_DIR/askpass" <<ASKPASS
+#!/bin/sh
+printf '%s\n' '$GUEST_PASSWORD'
+ASKPASS
+    chmod 700 "$WORK_DIR/askpass"
+}
+
+#| Run a command within the installed system, authenticated as GUEST_USER.
+#|
+#| ssh takes the password from the program specified by SSH_ASKPASS instead of
+#| from a terminal, and setting SSH_ASKPASS_REQUIRE=force makes it do so even
+#| without a display. The build host needs neither sshpass nor a key for this
+#| operation, and no additions are made to it.
+#|
+#| -F /dev/null keeps the build user's personal ssh configuration excluded, and
+#| UserKnownHostsFile=/dev/null keeps the guest's host key from being recorded.
+#| The second is not about cleanliness. Every installation produces fresh host
+#| keys, and once a key for this port is on record, ssh meets a different one
+#| the next night and switches password authentication off "to avoid
+#| man-in-the-middle attacks": the second night would be unable to log in.
+#|
+#| Neither end waits indefinitely: ssh abandons a guest that fails to respond
+#| within half a minute, or that ceases responding for one.
+in_guest() {
+    write_askpass
+    SSH_ASKPASS=$WORK_DIR/askpass SSH_ASKPASS_REQUIRE=force \
+        ssh -F /dev/null \
+            -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null \
+            -o StrictHostKeyChecking=no -o LogLevel=ERROR \
+            -o PubkeyAuthentication=no \
+            -o PreferredAuthentications=password,keyboard-interactive \
+            -o NumberOfPasswordPrompts=1 -o ConnectTimeout=30 \
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=2 \
+            -p "$SSH_PORT" "$GUEST_USER@127.0.0.1" "$@"
+}
+
+#| How many seconds to wait before attempting a login that was previously
+#| refused.
+#|
+#| A refusal immediately following the banner does not necessarily indicate a
+#| mistaken password. Until systemd-user-sessions.service has run, the file
+#| /run/nologin remains present, and as long as it exists, PAM rejects all
+#| users except root, using the identical message that ssh uses for an
+#| incorrect password. sshd may respond before that service has completed, so
+#| a refused login is tried again until the boot's deadline has passed. A
+#| password that is genuinely incorrect incurs a delay of the rest of
+#| BOOT_TIMEOUT before the run acknowledges it.
+LOGIN_RETRY=5
+# --- END guest-login ---------------------------------------------------------
+
+# --- BEGIN guest-report ------------------------------------------------------
+# Lifted by bin/test-install-in-qemu-test, which cuts between BEGIN and END.
+#
+#| What the installed system is asked once the harness has logged in. It runs
+#| there under sh, with $1 indicating the number of seconds remaining for the
+#| boot to conclude, and the subsequent arguments specifying the directories
+#| that hold the sessions its login screen offers.
+#|
+#| The tag begin comes first, before any waiting. A connection that terminates
+#| during the period when the boot is still pending has thereby indicated that
+#| the login succeeded, and is not interpreted as a login that was refused.
+#|
+#| It then waits for the completion of the boot process. sshd starts operating
+#| long before the boot concludes, and a unit that fails one minute after the
+#| banner, or an error recorded at that time, would otherwise remain
+#| undetected forever.
+#|
+#| Each line containing a response begins with a tag, ensuring that any output
+#| the login shell generates autonomously is ignored rather than treated as an
+#| answer. A question that cannot be posed indicates as much, since the blank
+#| response it would otherwise produce is equivalent to the answer of a clean
+#| system: no failed units from a systemctl that did not run, no errors in a
+#| journal inaccessible to the user. The kernel line reveals that the journal
+#| belongs to the system. A user not part of the groups authorized to access it
+#| sees only their own entries, with no kernel messages visible.
+#|
+#| Each session presented by the login screen is named under the tag
+#| session, using the file name without the .desktop extension: that is how
+#| the verdict learns which desktops have been installed.
+#|
+#| The tag end comes last, ensuring a report that was interrupted can be told
+#| from a short one.
+guest_report_script() {
+    cat <<'SH'
+echo begin
+state=$(timeout "$1" systemctl is-system-running --wait)
+echo "state ${state:-unsettled}"
+if [ -z "$state" ]; then
+    systemctl list-jobs --no-legend --no-pager | sed 's/^/job /'
+fi
+if failed=$(systemctl --failed --no-legend --plain --no-pager); then
+    printf '%s\n' "$failed" | sed -n 's/^./failed &/p'
+else
+    echo "unreadable failed-units"
+fi
+journalctl -k -q -n 1 -o cat --no-pager | sed -n '1s/.*/kernel-visible/p'
+if errors=$(journalctl -b -p err -q -o json --no-pager); then
+    printf '%s\n' "$errors" | sed -n 's/^{/journal {/p'
+else
+    echo "unreadable journal"
+fi
+shift
+for dir in "$@"; do
+    for session in "$dir"/*.desktop; do
+        [ -e "$session" ] || continue
+        session=${session##*/}
+        echo "session ${session%.desktop}"
+    done
+done
+echo end
+SH
+}
+
+#| Where the login screen finds the sessions it offers: Ditana's own session
+#| files, one per desktop, which ditana-config deploys alongside each
+#| desktop and to which /etc/greetd/config.toml points tuigreet.
+SESSION_DIRS=(/usr/share/ditana/wayland-sessions /usr/share/ditana/xsessions)
+# --- END guest-report --------------------------------------------------------
+
+# --- BEGIN guest-verdict -----------------------------------------------------
+# Lifted by bin/test-install-in-qemu-test, which cuts between BEGIN and END.
+#
+#| Errors a virtual machine records at every boot, conveying no details
+#| regarding what was installed. Each entry is a Python regular expression
+#| required to match a complete journal entry, formatted as cited by the
+#| verdict: "identifier (unit): message", or "identifier: message" for an entry
+#| not logged by a unit, such as the kernel's.
+#|
+#| Keep it short, and provide each entry with its reason. Each one is an
+#| error the test will not see again on any night.
+VM_NOISE=(
+    # The kernel finds the CPU it executes on vulnerable to RETBleed, and there
+    # is no mitigation it can apply against this vulnerability. In this guest
+    # that CPU is a virtual one, and the capabilities it provides are
+    # determined by the hypervisor, not by any component that was installed.
+    'kernel: RETBleed: WARNING: Spectre v2 mitigation leaves CPU vulnerable to RETBleed attacks, data leaks possible!'
+)
+
+#| Errors logged by a fresh installation that are real and being fixed
+#| elsewhere, but whose fix has not yet been incorporated into what the nightly
+#| test installs. Until that occurs, such an error lets the run pass.
+#|
+#| In contrast to VM_NOISE, nothing proceeds unnoticed here. Each run whose
+#| journal is accessible lists every entry in its output, accompanied by the
+#| errors that matched it, or by the remark that none were found, ensuring no
+#| entry is forgotten once its fix is delivered. The entries follow the same
+#| structure as VM_NOISE, and each includes the reason for its presence and the
+#| means to recognize when it can be removed.
+KNOWN_FAILURES=(
+    # systemd-boot-random-seed.service runs bootctl at each boot, and bootctl
+    # reports as a vulnerability that the EFI system partition and the random
+    # seed stored on it are accessible to every user: the partition is mounted
+    # in this manner. ditana-installer fixes this issue. Once the medium the
+    # nightly test installs from has been built with this fix, and a run names
+    # them as not seen, both entries may be removed.
+    "bootctl \\(systemd-boot-random-seed\\.service\\): Mount point '/boot/efi' which backs the random seed file is world accessible, which is a security hole!"
+    "bootctl \\(systemd-boot-random-seed\\.service\\): Random seed file '/boot/efi/loader/random-seed' is world accessible, which is a security hole!"
+    # The user-tmpfiles rule in ditana-config creates the link ~/RAMDisk for
+    # every user manager that starts, and the greeter possesses one as well.
+    # Its home directory is /, where it cannot create anything, and its user ID
+    # is whatever the installation assigned, so the pattern does not pin it.
+    # The error does not appear in every run: a trial run on the build host did
+    # not log it, even though nothing had been fixed. A single run stating
+    # "did not see" about it therefore carries no significance. ditana-config
+    # fixes the issue, and an installation fetches its configuration from
+    # latest: the entry may be removed only after that fix has reached latest.
+    "systemd-tmpfiles \\(user@[0-9]+\\.service\\): Failed to create symlink '/RAMDisk': Permission denied"
+)
+
+#| The desktops a Quick installation offers at its login screen, each via a
+#| session file named by Ditana as <desktop>-ditana.desktop. One that is
+#| absent causes the run to fail. niri is the reason this check exists: the
+#| installer omits it when no GPU fit for a Wayland compositor is detected,
+#| and when it does, nothing fails -- the night simply stops testing niri.
+DESKTOPS=(cosmic niri wayfire xfce)
+
+#| What is incorrect about the installed system, in a single line, or nothing
+#| if there is nothing. $1 is the report generated by guest_report_script, $2
+#| is the exit status of ssh, $3 is the last line ssh wrote to stderr.
+#|
+#| One line, since that is what becomes the detail of the verdict:
+#| ditana-test-install keeps the final line written by the harness to stderr.
+#| The counts precede the lists for the same reason. The detail is cut at 500
+#| characters, and a list that has been cut still indicates its original
+#| length.
+#|
+#| A known failure is not a complaint. It is named on stderr instead, with one
+#| line for each error that matched an entry in KNOWN_FAILURES and one line
+#| for each entry that nothing matched, thereby appearing in the output of
+#| every run.
+#|
+#| A report that cannot be judged is a complaint of its own, not an empty one.
+guest_complaints() {
+    python3 - "$1" "$2" "$3" "$BOOT_TIMEOUT" "$GUEST_USER" \
+            "${#VM_NOISE[@]}" "${VM_NOISE[@]}" \
+            "${#KNOWN_FAILURES[@]}" "${KNOWN_FAILURES[@]}" \
+            "${#DESKTOPS[@]}" "${DESKTOPS[@]}" <<'PY' ||
+import json, re, sys
+
+report, ssh_status, ssh_said, boot_timeout, user, *lists = sys.argv[1:]
+
+# Whatever a journal entry holds, the verdict must be written, in whatever
+# encoding the harness's output uses.
+sys.stdout.reconfigure(errors="replace")
+sys.stderr.reconfigure(errors="replace")
+
+
+def listed():
+    # The lists appear one after another on the command line, each succeeding
+    # its respective length.
+    count = int(lists.pop(0))
+    taken = lists[:count]
+    del lists[:count]
+    return taken
+
+
+noise = [re.compile(pattern) for pattern in listed()]
+known = [re.compile(pattern) for pattern in listed()]
+desktops = listed()
+
+
+def text(value):
+    # journalctl -o json gives a field as a string, as null if it exceeds 4096
+    # bytes, as a list of bytes when it is not printable UTF-8, and as a list
+    # of such values when the entry carries the field multiple times.
+    if isinstance(value, list):
+        if all(isinstance(byte, int) and 0 <= byte <= 255 for byte in value):
+            value = bytes(value).decode("utf-8", "replace")
+        else:
+            return " / ".join(filter(None, map(text, value)))
+    return " ".join(str("" if value is None else value).split())
+
+
+def counted(number, thing):
+    return f"{number} {thing}{'' if number == 1 else 's'}"
+
+
+state, jobs, failed, unreadable, errors = None, [], [], [], []
+sessions, seen = set(), [[] for _ in known]
+began = visible = complete = False
+try:
+    with open(report, encoding="utf-8", errors="replace") as fh:
+        lines = fh.read().splitlines()
+except OSError:
+    lines = []
+for line in lines:
+    tag, _, rest = line.partition(" ")
+    if tag == "begin":
+        began = True
+    elif tag == "state":
+        state = rest
+    elif tag == "job":
+        fields = rest.split()
+        jobs.append(fields[1] if len(fields) > 1 else rest)
+    elif tag == "failed":
+        failed.append(rest.split()[0])
+    elif tag == "unreadable":
+        unreadable.append(rest)
+    elif tag == "kernel-visible":
+        visible = True
+    elif tag == "journal":
+        try:
+            entry = json.loads(rest)
+        except ValueError:
+            unreadable.append("journal")
+            continue
+        who = text(entry.get("SYSLOG_IDENTIFIER")) or text(entry.get("_COMM")) or "?"
+        unit = text(entry.get("_SYSTEMD_UNIT"))
+        said = f"{who} ({unit})" if unit else who
+        said = f"{said}: {text(entry.get('MESSAGE'))}"
+        if any(pattern.fullmatch(said) for pattern in noise):
+            continue
+        for index, pattern in enumerate(known):
+            if pattern.fullmatch(said):
+                seen[index].append(said)
+                break
+        else:
+            errors.append(said)
+    elif tag == "session":
+        sessions.add(rest)
+    elif tag == "end":
+        complete = True
+
+if not began and ssh_status == "255":
+    print(f"{user} could not log in: {ssh_said or 'ssh gave no reason'}")
+    sys.exit()
+
+complaints = []
+if not complete:
+    complaints.append("the connection broke off before it had said everything")
+elif state is None:
+    complaints.append("it did not say whether it had finished starting")
+if state == "unsettled":
+    waiting = f", still waiting for {', '.join(jobs)}" if jobs else ""
+    complaints.append(f"it had not finished starting {boot_timeout}s after "
+                      f"it was switched on{waiting}")
+elif state not in (None, "running", "degraded"):
+    complaints.append(f"it gives its state as {state}")
+missing = [desktop for desktop in desktops if f"{desktop}-ditana" not in sessions]
+if complete and missing:
+    complaints.append(f"{counted(len(missing), 'desktop')} "
+                      f"{'is' if len(missing) == 1 else 'are'} not installed: "
+                      f"{', '.join(missing)}")
+if failed:
+    complaints.append(f"{counted(len(failed), 'unit')} failed: {', '.join(failed)}")
+if "failed-units" in unreadable:
+    complaints.append("its failed units could not be listed")
+if "journal" in unreadable:
+    complaints.append("its journal could not be read")
+elif complete and not visible:
+    complaints.append(f"its journal shows {user} no kernel messages, so "
+                      f"whether it holds errors cannot be told")
+elif complete:
+    for pattern, matched in zip(known, seen):
+        for said in matched:
+            print(f"A known failure, let pass: {said}", file=sys.stderr)
+        if not matched:
+            print(f"A known failure that this run did not see, so it may have "
+                  f"been fixed: {pattern.pattern}", file=sys.stderr)
+if errors:
+    complaints.append(f"its journal holds {counted(len(errors), 'error')}: "
+                      f"{' | '.join(errors)}")
+print("; ".join(complaints))
+PY
+        echo "what it reported about itself could not be judged"
+}
+# --- END guest-verdict -------------------------------------------------------
+
 # --- the medium must ask -----------------------------------------------------
 # Before anything is installed on purpose: boot the medium with a disk and
 # nothing else, and require that it does not install anything.
@@ -258,6 +621,7 @@ qemu-system-x86_64 \
         -boot d \
         -netdev user,id=net0 \
         -device virtio-net-pci,netdev=net0 \
+        "${GUEST_GPU[@]}" \
         -display none \
         -serial "file:$MEDIUM_LOG" \
         -monitor "unix:$MONITOR,server,nowait" \
@@ -323,6 +687,7 @@ qemu-system-x86_64 \
         -boot d \
         -netdev user,id=net0 \
         -device virtio-net-pci,netdev=net0 \
+        "${GUEST_GPU[@]}" \
         -display none \
         -serial "file:$LOG" \
         -monitor "unix:$MONITOR,server,nowait" \
@@ -384,8 +749,10 @@ boot_started=$SECONDS
 # to multi-user, the network came up and a service started. No single check
 # available from outside covers more of an installation than that one.
 #
-# Logging in is neither possible nor needed: the banner is sent before
-# authentication, and it is the only thing being asked for.
+# The banner is merely the initial statement it must make. It is transmitted
+# before any user logs in, thus conveying no information about what else
+# started up or failed to start; that detail is queried from within the guest,
+# following the banner.
 SSH_PORT=${DITANA_TEST_INSTALL_SSH_PORT:-2222}
 BOOT_TIMEOUT=${DITANA_TEST_INSTALL_BOOT_TIMEOUT:-600}
 BOOT_LOG=$WORK_DIR/qemu-boot.log
@@ -403,12 +770,39 @@ qemu-system-x86_64 \
         -device virtio-blk-pci,drive=root0,serial=ditana-test-root \
         -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22" \
         -device virtio-net-pci,netdev=net0 \
+        "${GUEST_GPU[@]}" \
         -display none \
         -serial "file:$BOOT_LOG" \
         -monitor "unix:$MONITOR,server,nowait" \
         -no-reboot &
 boot_pid=$!
 set -e
+
+# --- BEGIN guest-stop --------------------------------------------------------
+# Lifted by bin/test-install-in-qemu-test, which cuts between BEGIN and END.
+#
+#| Stop the installed system and await its termination.
+stop_guest() {
+    kill "$boot_pid" 2>/dev/null || return 0
+    wait "$boot_pid" 2>/dev/null || true
+}
+
+#| From this point forward, no way out of this script leaves the guest
+#| running. A QEMU surviving beyond the harness keeps the maintenance lock it
+#| inherited, and the next job waits for a guest nobody is watching.
+#|
+#| The intended exit paths halt the guest before any explanation: QEMU
+#| announces on stderr that it was shut down, and the last line there is the
+#| detail of the verdict. This catches the other cases -- a write that fails
+#| under set -e, a signal -- and says so, for the same reason.
+stop_guest_on_exit() {
+    local status=$?
+    kill -0 "$boot_pid" 2>/dev/null || return 0
+    stop_guest
+    echo "The harness stopped (exit status $status) while the installed system was still running, and stopped that too." >&2
+}
+trap stop_guest_on_exit EXIT
+# --- END guest-stop ----------------------------------------------------------
 
 # --- BEGIN banner-probe ------------------------------------------------------
 # Lifted by bin/test-install-in-qemu-test, which cuts between BEGIN and END.
@@ -443,17 +837,51 @@ while (( SECONDS < deadline )); do
 done
 # --- END banner-probe --------------------------------------------------------
 
+# --- BEGIN guest-check -------------------------------------------------------
+# Lifted by bin/test-install-in-qemu-test, which cuts between BEGIN and END.
+#
 if [[ -z $banner ]]; then
     screendump
-    kill "$boot_pid" 2>/dev/null || true
-    wait "$boot_pid" 2>/dev/null || true
+    stop_guest
     die "The installed system did not answer on port 22 within ${BOOT_TIMEOUT}s. It was installed, but it does not come up."
 fi
-
-kill "$boot_pid" 2>/dev/null || true
-wait "$boot_pid" 2>/dev/null || true
 
 record stage booted
 record boot-seconds $((SECONDS - boot_started))
 echo "The installed system booted and answered: ${banner%%$'\r'*}"
+
+# After logging in, the system is asked about its own state, and the guest
+# operates solely until a response is provided. What remains of BOOT_TIMEOUT
+# represents the duration allocated for the boot process to complete: it serves
+# as one budget for the system's startup, regardless of how this time is
+# divided between reaching the banner and reaching the end.
+#
+# The same budget accounts for a login that is rejected and attempted
+# again, due to the reason LOGIN_RETRY gives. A connection that
+# disconnects after the report has been initiated is not retried: the
+# login succeeded, and what broke is the verdict's business.
+REPORT=$WORK_DIR/guest-report
+guest_report_script > "$WORK_DIR/guest-report.sh"
+while :; do
+    settle=$((deadline - SECONDS))
+    (( settle >= 1 )) || settle=1
+    ssh_status=0
+    in_guest sh -s -- "$settle" "${SESSION_DIRS[@]}" < "$WORK_DIR/guest-report.sh" \
+        > "$REPORT" 2> "$WORK_DIR/guest-ssh.log" || ssh_status=$?
+    if (( ssh_status != 255 )) || grep -qx begin "$REPORT"; then break; fi
+    (( SECONDS + LOGIN_RETRY < deadline )) || break
+    sleep "$LOGIN_RETRY"
+done
+ssh_said=$(tail -n 1 "$WORK_DIR/guest-ssh.log" | tr -d '\r')
+complaints=$(guest_complaints "$REPORT" "$ssh_status" "$ssh_said")
+
+# The screen is captured while the guest remains active, as occurs at every
+# other point where a run fails.
+[[ -z $complaints ]] || screendump
+stop_guest
+
+[[ -z $complaints ]] || die "The installed system came up, but ${complaints%.}."
+
+echo "Logged in as $GUEST_USER: ${DESKTOPS[*]} are installed, no unit failed, and the journal holds no error that is neither the noise of a virtual machine nor a known failure."
 echo "Disk: $DISK, install log: $LOG, boot log: $BOOT_LOG"
+# --- END guest-check ---------------------------------------------------------
