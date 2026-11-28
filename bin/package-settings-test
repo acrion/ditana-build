@@ -1,0 +1,713 @@
+#!/usr/bin/env python
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Controls for packages.d/, the settings a package has for its own build.
+
+A folder per package directory, named as packages.tsv names the directory,
+may hold a makepkg.conf, and makepkg reads it when that package is built in
+the chroot, after the chroot's own makepkg.conf. That is how
+001-hardened_malloc is built without -march=native, which had put the build
+host's AVX2 and BMI2 instructions into the library.
+
+The chroot build needs root and does not happen here. sudo is replaced by a
+stub on PATH that keeps what makechrootpkg was told and what the file bound
+into its container held, and that leaves a package behind as makechrootpkg
+would. What makepkg in the chroot makes of that file is asked of makepkg's
+own configuration loader, and what make makes of the setting for
+hardened_malloc is asked of make.
+
+Run:  ./package-settings-test
+"""
+
+import contextlib
+import datetime
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SUDOERS = os.path.normpath(os.path.join(HERE, "..", "etc", "sudoers.d", "50-ditana-build"))
+SETUP_BUILDROOT = os.path.join(HERE, "setup-buildroot")
+
+os.environ.update(
+    GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.org",
+    GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.org",
+    GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null",
+)
+# The packages start from a commit in January; what was built from them, and
+# what packages.d specifies regarding them, is dated February or March.
+IN_JANUARY = {"GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+              "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"}
+FEBRUARY = datetime.datetime(2026, 2, 1, tzinfo=datetime.timezone.utc).timestamp()
+MARCH = datetime.datetime(2026, 3, 1, tzinfo=datetime.timezone.utc).timestamp()
+
+# Acts as a substitute for sudo. It keeps its arguments, and for
+# makechrootpkg it produces a copy of the file that -D binds, as the
+# container would have read it; then it leaves a package behind, just as
+# makechrootpkg does. What it keeps is filed under the name of the clone, and
+# the package is named after the clone as well, since the directory
+# containing the PKGBUILD, where the build takes place, might be located
+# beneath it. The package is a plain tar, which chrome-sandbox-check opens
+# regardless of the name's indication regarding compression.
+#
+# The copy is performed using cp --reflink=never. On ZFS employing block
+# cloning, a plain cp clones the file's blocks via FICLONE, and cat into a
+# regular file achieves the same via copy_file_range, which ZFS fulfils using
+# identical block cloning; both files reside within the same pool when the
+# temporary directory is located on ZFS. The pipeline writes the file
+# immediately before the build, so its blocks remain associated with the open
+# transaction group, and with zfs_bclone_wait_dirty=1, cloning waits until
+# that group is synchronized, which has previously delayed a run of this
+# suite by several minutes.
+FAKE_SUDO = r"""#!/usr/bin/env bash
+clone=$(git rev-parse --show-toplevel 2>/dev/null) || clone=$PWD
+seen=$FAKE_BUILDS/${clone##*/}
+printf '%s\n' "$@" > "$seen.args"
+[[ ${2-} == makechrootpkg ]] || exit 0
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+    if [[ ${args[i]} == -D ]]; then
+        bound=${args[i+1]%%:*}
+        [[ -f $bound ]] && cp --reflink=never "$bound" "$seen.bound"
+    fi
+done
+name=${clone##*/}
+name=${name#*-}
+printf 'pkgname = %s\n' "$name" > .PKGINFO
+tar -cf "$name-1-1-any.pkg.tar.zst" .PKGINFO
+rm -f .PKGINFO
+"""
+
+# hardened_malloc's build, reduced to the lines that decide: the variant's
+# configuration assigns CONFIG_NATIVE using :=, and the Makefile converts this
+# into -march=native.
+MAKEFILE = """\
+VARIANT := default
+include config/$(VARIANT).mk
+SHARED_FLAGS := -O3
+ifeq ($(CONFIG_NATIVE),true)
+    SHARED_FLAGS += -march=native
+endif
+flags:
+\t@echo $(SHARED_FLAGS)
+"""
+
+# makepkg's internal loader operating on a copy of the chroot's
+# configuration, followed by the actions performed by build() in
+# hardened_malloc's PKGBUILD. makepkg exports MAKEFLAGS for the build
+# functions (prepare_buildenv located in /usr/share/makepkg/buildenv.sh).
+LOAD_AND_MAKE = r"""
+source /usr/share/makepkg/util/config.sh || exit 1
+source_makepkg_config "$1"
+export MAKEFLAGS
+printf 'MAKEFLAGS=%s\n' "$MAKEFLAGS"
+cd "$2" || exit 1
+for variant in default light; do
+    printf '%s=%s\n' "$variant" "$(make -s VARIANT="$variant")"
+done
+"""
+
+LOAD_AND_PRINT = r"""
+source /usr/share/makepkg/util/config.sh || exit 1
+source_makepkg_config "$1"
+shift
+for name; do printf '%s=%s\n' "$name" "${!name}"; done
+"""
+
+
+def load_pipeline(path=None):
+    loader = importlib.machinery.SourceFileLoader(
+        "build_ditana_packages", path or os.path.join(HERE, "build-ditana-packages"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def write(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fh:
+        fh.write(text)
+    os.chmod(path, mode)
+
+
+def read(path):
+    try:
+        with open(path) as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+
+
+def git(cwd, *args, env=None):
+    return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
+                          env={**os.environ, **(env or {})}, check=True)
+
+
+class Report:
+    def __init__(self):
+        self.checked = 0
+        self.failures = []
+
+    def case(self, label, condition, detail=""):
+        self.checked += 1
+        if condition:
+            print(f"  ok   {label}")
+        else:
+            print(f"  FAIL {label}{': ' + str(detail) if detail else ''}")
+            self.failures.append(label)
+
+
+@contextlib.contextmanager
+def output_to(path):
+    """What a run prints, its subprocesses included, into path."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved = [os.dup(1), os.dup(2)]
+    with open(path, "w") as fh:
+        os.dup2(fh.fileno(), 1)
+        os.dup2(fh.fileno(), 2)
+        try:
+            yield
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.dup2(saved[0], 1)
+            os.dup2(saved[1], 2)
+            for fd in saved:
+                os.close(fd)
+
+
+@contextlib.contextmanager
+def stubs_on_path(root):
+    """sudo, makepkg and repo-add replaced, and the stub sudo told where to
+    keep what it saw: root/builds."""
+    directory = os.path.join(root, "stubs")
+    write(os.path.join(directory, "sudo"), FAKE_SUDO, 0o755)
+    # makepkg is requested to generate .SRCINFO and to verify the sources, and
+    # within these trees there is nothing to state regarding either.
+    write(os.path.join(directory, "makepkg"), "#!/bin/sh\nexit 0\n", 0o755)
+    write(os.path.join(directory, "repo-add"), "#!/bin/sh\nexit 0\n", 0o755)
+    os.makedirs(os.path.join(root, "builds"), exist_ok=True)
+    environment = dict(os.environ)
+    os.environ["PATH"] = directory + os.pathsep + os.environ["PATH"]
+    os.environ["FAKE_BUILDS"] = os.path.join(root, "builds")
+    try:
+        yield os.path.join(root, "builds")
+    finally:
+        os.environ.clear()
+        os.environ.update(environment)
+
+
+def make_clone(root, name, artefact_time=None, subdir=""):
+    """An upstream with one commit from January and its clone in root/tree,
+    with a package built at artefact_time beside the PKGBUILD, or none. The
+    PKGBUILD lies in subdir of the clone, if one is given."""
+    upstream = os.path.join(root, "remotes", name)
+    os.makedirs(upstream)
+    git(upstream, "init", "--quiet", "--initial-branch=master")
+    write(os.path.join(upstream, subdir, "PKGBUILD"),
+          f"pkgname={name[4:]}\npkgver=1\npkgrel=1\narch=(any)\n")
+    # Tracked, and as empty as the makepkg stub regenerates it, so that a clone
+    # with nothing else written to it reveals no alteration whatsoever.
+    write(os.path.join(upstream, subdir, ".SRCINFO"), "")
+    write(os.path.join(upstream, ".gitignore"), "*.zst\n")
+    git(upstream, "add", "-A")
+    git(upstream, "commit", "--quiet", "-m", "initial", env=IN_JANUARY)
+    clone = os.path.join(root, "tree", name)
+    subprocess.run(["git", "clone", "--quiet", upstream, clone],
+                   capture_output=True, text=True, check=True)
+    if artefact_time is not None:
+        artefact = os.path.join(clone, subdir, f"{name[4:]}-1-1-any.pkg.tar.zst")
+        write(artefact, "artefact\n")
+        os.utime(artefact, (artefact_time, artefact_time))
+    return upstream, clone
+
+
+def settings(root, name, text, written=None):
+    """root/packages.d/<name>/makepkg.conf holding text, last written at written."""
+    path = os.path.join(root, "packages.d", name, "makepkg.conf")
+    write(path, text)
+    if written is not None:
+        os.utime(path, (written, written))
+    return path
+
+
+def run_pipeline(root, manifest=None):
+    """main() of the pipeline, run in root/tree as a build-only host runs it,
+    with packages.d and the paths setup-buildroot creates under root.
+    manifest replaces the packages.tsv the pipeline finds by itself.
+
+    Returns the exit status, the run record and the tail of what the run
+    printed.
+    """
+    # notify() reaches ditana-notify, which on a workstation having a transport
+    # configured acts as a push to a phone; an empty NOTIFY_COMMAND directs it
+    # to no location.
+    write(os.path.join(root, "maintenance.conf"), 'NOTIFY_COMMAND=""\n')
+    write(os.path.join(root, "package-build.conf"), "# no servers here\n")
+    os.makedirs(os.path.join(root, "buildroot", "root"), exist_ok=True)
+    os.makedirs(os.path.join(root, "buildroot-package"), exist_ok=True)
+    tree = os.path.join(root, "tree")
+    log = os.path.join(root, "run.log")
+    started_in = os.getcwd()
+    with stubs_on_path(root):
+        os.environ["DITANA_MAINTENANCE_CONF"] = os.path.join(root, "maintenance.conf")
+        os.environ["DITANA_BUILD_CONF"] = os.path.join(root, "package-build.conf")
+        os.chdir(tree)
+        try:
+            pipeline = load_pipeline()
+            if manifest:
+                pipeline.MANIFEST = manifest
+            pipeline.PACKAGE_SETTINGS = os.path.join(root, "packages.d")
+            pipeline.BUILDROOT = os.path.join(root, "buildroot")
+            pipeline.BUILDROOT_CACHE = os.path.join(root, "buildroot-cache")
+            pipeline.BUILDROOT_PACKAGE_CONF = os.path.join(root, "buildroot-package",
+                                                           "makepkg.conf")
+            # The single step replaced: it runs pacman as root within this
+            # host's chroot, and requires nothing from the tree or from
+            # packages.d.
+            pipeline.update_buildroot = lambda: None
+            sys.argv = ["build-ditana-packages", "--build-only"]
+            with output_to(log):
+                try:
+                    pipeline.main()
+                    code = 0
+                except SystemExit as e:
+                    code = e.code
+        finally:
+            os.chdir(started_in)
+
+    records = [f for f in glob.glob(os.path.join(tree, "build-runs", "*.json"))
+               if not f.endswith("index.json")]
+    record = {}
+    if len(records) == 1:
+        with open(records[0]) as fh:
+            record = json.load(fh)
+    return code, record, (read(log) or "")[-1500:]
+
+
+def commands_in(node):
+    """Every command, with its arguments, in what cvtsudoers -f json prints."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "command":
+                yield value
+            else:
+                yield from commands_in(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from commands_in(value)
+
+
+def sudo_rule_case(r, root):
+    """The command sudo lets the pipeline run, against the one it runs.
+
+    The pipeline calls sudo with -n. Where this file is the build user's only
+    NOPASSWD grant, sudo refuses a call that does not match the rule word for
+    word, without asking, and every package due for a rebuild stops the run
+    there. Where it is not -- the build VM gives the build user passwordless
+    sudo, and aurto ships an unpinned rule for %wheel -- sudo lets the call
+    through regardless, and the mismatch does not show at all. The argument
+    -D carries is the part most easily got wrong: its colon has to be escaped
+    in sudoers, and the path has to be the same on every host, since the rule
+    names it.
+    """
+    print("the rule sudo grants for the chroot build, and the call it is for:")
+    pipeline = load_pipeline()
+    # This case checks the command; the file it binds gets written to a
+    # directory that only setup-buildroot creates.
+    pipeline.stage_package_conf = lambda pkg_name: None
+    pkg_dir = os.path.join(root, "001-x")
+    os.makedirs(pkg_dir)
+    with stubs_on_path(root) as builds, output_to(os.path.join(root, "call.log")):
+        pipeline.build_in_chroot("001-x", pkg_dir)
+    call = (read(os.path.join(builds, "001-x.args")) or "").splitlines()
+
+    if not shutil.which("cvtsudoers"):
+        print("  skip cvtsudoers (part of sudo) is not installed, so sudoers cannot be read as sudo reads it")
+    else:
+        parsed = subprocess.run(["cvtsudoers", "-f", "json", SUDOERS],
+                                capture_output=True, text=True)
+        rules = [command.split(" ") for command in
+                 commands_in(json.loads(parsed.stdout) if parsed.returncode == 0 else {})]
+        rule = next((words for words in rules
+                     if os.path.basename(words[0]) == "makechrootpkg"), None)
+        r.case("the file parses as sudo reads it", parsed.returncode == 0, parsed.stderr.strip())
+        r.case("and its makechrootpkg rule is the call, argument for argument",
+               rule is not None and call[:1] == ["-n"] and call[1:2] == ["makechrootpkg"]
+               and rule[1:] == call[2:],
+               f"\n    rule: {rule}\n    call: {call}")
+        r.case("binding the file the pipeline writes, as the file makepkg reads",
+               rule is not None
+               and f"{pipeline.BUILDROOT_PACKAGE_CONF}:{pipeline.CHROOT_PACKAGE_CONF}" in rule,
+               rule)
+
+    # Written into the root's makepkg.conf.d before each build, the file would
+    # be accessible to every later build's copy whenever a run is interrupted
+    # between writing it and removing it.
+    chroot_root = os.path.join(pipeline.BUILDROOT, "root")
+    r.case("the file it binds lies outside the chroot's root, which every build is copied from",
+           os.path.commonpath([pipeline.BUILDROOT_PACKAGE_CONF, chroot_root]) != chroot_root,
+           pipeline.BUILDROOT_PACKAGE_CONF)
+
+    script = read(SETUP_BUILDROOT) or ""
+    directory = re.search(r"^PACKAGE_CONF_DIR=(\S+)$", script, re.MULTILINE)
+    r.case("setup-buildroot creates the directory that file is written to, for the build user",
+           directory is not None
+           and directory.group(1) == os.path.dirname(pipeline.BUILDROOT_PACKAGE_CONF)
+           and re.search(r'^install -d .*-o "\$build_user" .*"\$PACKAGE_CONF_DIR"$',
+                         script, re.MULTILINE) is not None,
+           directory.group(1) if directory else "no PACKAGE_CONF_DIR= in setup-buildroot")
+
+
+def unprepared_host_case(r, root):
+    """A build host whose setup-buildroot predates packages.d.
+
+    That is the state of every existing host between pulling this repository
+    and running setup-buildroot again. Without the check, the first package
+    due for a rebuild would fail on a missing directory, hours into the run;
+    with it, the run stops before the chroot is touched and says what to do.
+    """
+    print("\na host whose setup-buildroot predates packages.d:")
+    pipeline = load_pipeline()
+    pipeline.BUILDROOT = os.path.join(root, "buildroot")
+    os.makedirs(os.path.join(pipeline.BUILDROOT, "root"))
+    pipeline.BUILDROOT_PACMAN_CONF = os.path.join(root, "pacman-buildroot.conf")
+    write(pipeline.BUILDROOT_PACMAN_CONF, "")
+    pipeline.BUILDROOT_PACKAGE_CONF = os.path.join(root, "never-set-up", "makepkg.conf")
+    said = None
+    started_in = os.getcwd()
+    os.chdir(root)
+    try:
+        with stubs_on_path(root) as builds, output_to(os.path.join(root, "update.log")):
+            try:
+                pipeline.update_buildroot()
+            except pipeline.RunAborted as e:
+                said = str(e)
+    finally:
+        os.chdir(started_in)
+    r.case("stops the run, naming the directory and setup-buildroot",
+           said is not None and os.path.join(root, "never-set-up") in said
+           and "setup-buildroot" in said, said)
+    r.case("before the chroot is touched", not os.listdir(builds), os.listdir(builds))
+
+
+def run_case(r, root):
+    """One run over four packages: one without a makepkg.conf of its own,
+    built first, one whose makepkg.conf changed after its package was built,
+    one whose makepkg.conf is older than its package, and, built last, one
+    whose makepkg.conf changed as well and whose PKGBUILD lies in a
+    subdirectory of its clone.
+
+    The file the chroot reads them through starts out holding what a run
+    leaves there when it stops while a package with settings is building.
+    """
+    print("\na run over packages with settings of their own and one without:")
+    make_clone(root, "001-plain")
+    make_clone(root, "002-tuned", artefact_time=FEBRUARY)
+    make_clone(root, "003-settled", artefact_time=MARCH)
+    tuned = 'MAKEFLAGS+=" TUNED=1"\n'
+    settings(root, "002-tuned", tuned, written=MARCH)
+    settings(root, "003-settled", 'CFLAGS+=" -O1"\n', written=FEBRUARY)
+    # The shape of 003-ditana-assistant, whose PKGBUILD lies in
+    # packaging/arch/. The folder in packages.d bears the same name as the
+    # clone, just as the line in packages.tsv does; when seeking the setting via
+    # the PKGBUILD's directory, it would be requested under arch and never
+    # found.
+    make_clone(root, "004-in-subdir", artefact_time=FEBRUARY, subdir="packaging/arch")
+    in_subdir = 'MAKEFLAGS+=" IN_SUBDIR=1"\n'
+    settings(root, "004-in-subdir", in_subdir, written=MARCH)
+    bound = os.path.join(root, "buildroot-package", "makepkg.conf")
+    write(bound, 'MAKEFLAGS+=" LEFT=over"\n')
+
+    code, record, tail = run_pipeline(root)
+    status = {p["name"]: p["status"] for p in record.get("packages", [])}
+    builds = os.path.join(root, "builds")
+
+    r.case("completes", code == 0 and record.get("outcome") == "built",
+           f"exit {code}\n{record.get('message') or tail}")
+    # Its clone has not been updated since January and its package dates
+    # from February: the sole item more recent than the package is the
+    # makepkg.conf, written in March.
+    r.case("a package whose makepkg.conf is newer than its artefact is rebuilt",
+           status.get("002-tuned") == "rebuilt", record.get("packages"))
+    r.case("and its build reads that makepkg.conf through the file -D binds",
+           read(os.path.join(builds, "002-tuned.bound")) == tuned,
+           read(os.path.join(builds, "002-tuned.bound")))
+    r.case("a package whose PKGBUILD lies in a subdirectory of its clone is rebuilt "
+           "for its makepkg.conf as well",
+           status.get("004-in-subdir") == "rebuilt", record.get("packages"))
+    r.case("and its build reads it, found by the name of the clone rather than of "
+           "the PKGBUILD's directory",
+           read(os.path.join(builds, "004-in-subdir.bound")) == in_subdir,
+           read(os.path.join(builds, "004-in-subdir.bound")))
+    r.case("one whose makepkg.conf is older than its artefact stays current",
+           status.get("003-settled") == "current", record.get("packages"))
+    # The file is written before every build, not merely before one that
+    # requires settings to be placed there. Otherwise, a package would build
+    # using whatever remained from the prior build.
+    r.case("a package without one reads an empty file there, not what a stopped run left",
+           read(os.path.join(builds, "001-plain.bound")) == "",
+           read(os.path.join(builds, "001-plain.bound")))
+    # The final build during the run is one that includes settings, thus
+    # the file is empty solely if it was emptied afterwards.
+    r.case("which is empty again once the run is over", read(bound) == "", read(bound))
+    chroot_root = os.path.join(root, "buildroot", "root")
+    r.case("nothing was written into the chroot's root", not os.listdir(chroot_root),
+           os.listdir(chroot_root))
+    changed = {name: git(os.path.join(root, "tree", name), "status", "--porcelain").stdout
+               for name in ("001-plain", "002-tuned", "003-settled", "004-in-subdir")}
+    r.case("and every clone is as upstream left it", not any(changed.values()), changed)
+
+
+def stray_case(r, root):
+    """One run whose packages.d has entries that no build of the tree reads:
+    folders that no package directory of the tree matches, the folder of a
+    package that packages.tsv lists but the tree has no clone of yet,
+    folders of packages the tree has that hold something other than a
+    makepkg.conf alone, and files named like a package directory. Looked up
+    from the package's side alone, each of them would have been passed over
+    without a word."""
+    print("\na run whose packages.d holds settings no build of the tree reads:")
+    kept_upstream, kept = make_clone(root, "001-kept", artefact_time=MARCH)
+    make_clone(root, "002-moved", artefact_time=MARCH)
+    for name in ("002-filed", "002-confed", "003-misnamed", "003-noted", "003-emptied"):
+        make_clone(root, name, artefact_time=MARCH)
+    # Now written, and thus newer than the package: a run that passed the
+    # check would trigger a rebuild of 001-kept, and the stub would
+    # indicate as much.
+    settings(root, "001-kept", 'CFLAGS+=" -O1"\n')
+    # 002-moved was 001-moved prior to shifting into a different group, and its
+    # folder stayed behind under the old name.
+    settings(root, "001-moved", 'MAKEFLAGS+=" X=1"\n')
+    # The folder of a package that has left the build.
+    settings(root, "004-gone", 'MAKEFLAGS+=" X=1"\n')
+    # A package packages.tsv has acquired, yet this host has not yet cloned it.
+    settings(root, "005-uncloned", 'MAKEFLAGS+=" X=1"\n')
+    # Folders of packages the tree has, each holding something other than its
+    # makepkg.conf alone: a setting under a misspelt name, a note alongside it,
+    # and nothing at all.
+    write(os.path.join(root, "packages.d", "003-misnamed", "makepkg.cnf"), 'CFLAGS+=" -O1"\n')
+    settings(root, "003-noted", 'CFLAGS+=" -O1"\n')
+    write(os.path.join(root, "packages.d", "003-noted", "NOTES"), "why -O1\n")
+    os.makedirs(os.path.join(root, "packages.d", "003-emptied"))
+    # Files situated directly within packages.d and named like a package
+    # directory: a setting written to packages.d/002-filed instead of
+    # packages.d/002-filed/makepkg.conf, and another named after the pieces in
+    # /etc/makepkg.conf.d/, which no package directory bears. Passed over just
+    # like the README below, either setting would vanish without a word; the
+    # prefix alone decides.
+    write(os.path.join(root, "packages.d", "002-filed"), 'MAKEFLAGS+=" X=1"\n')
+    write(os.path.join(root, "packages.d", "002-confed.conf"), 'MAKEFLAGS+=" X=1"\n')
+    # A file situated directly inside packages.d, if its name does not include
+    # the prefix of a package directory, is not a settings folder, and the
+    # check passes over it.
+    write(os.path.join(root, "packages.d", "README.md"), "What the folders here are for.\n")
+    # The first clone within the tree has a commit to pull, ensuring that a
+    # check performed solely once the loop has commenced would leave a trace.
+    write(os.path.join(kept_upstream, "README"), "moved on\n")
+    git(kept_upstream, "add", "-A")
+    git(kept_upstream, "commit", "--quiet", "-m", "move on")
+    head = git(kept, "rev-parse", "HEAD").stdout
+    manifest = os.path.join(root, "packages.tsv")
+    write(manifest, "".join(
+        f"{name}\torigin\thttps://aur.archlinux.org/{name[4:]}.git\n"
+        for name in ("001-kept", "002-moved", "002-filed", "002-confed", "003-misnamed",
+                     "003-noted", "003-emptied", "005-uncloned")))
+
+    code, record, tail = run_pipeline(root, manifest=manifest)
+    message = record.get("message", "")
+    named = {}
+    for part in message.split("\n\n"):
+        for line in part.splitlines():
+            if line.startswith("  "):
+                name, _, contents = line.strip().partition(": ")
+                named.setdefault(name, []).append((contents, part))
+
+    def parts(name):
+        return [part for _, part in named.get(name, [])]
+
+    def held(name):
+        return [contents for contents, _ in named.get(name, [])]
+
+    r.case("the run stops", code == 1, f"exit {code}\n{tail}")
+    r.case("and is recorded as held back", record.get("outcome") == "held-back",
+           record.get("outcome"))
+    r.case("naming every folder no package directory matches, to be renamed or removed",
+           all(any("renamed" in part and "removed" in part for part in parts(name))
+               for name in ("001-moved", "004-gone")), message or tail)
+    r.case("and the folder of a package packages.tsv lists but the tree has no clone of yet",
+           "005-uncloned" in named, message or tail)
+    # Renaming or removing that folder, as the advice for the others
+    # indicates, would result in losing the setting the package is about
+    # to receive. The record is published, and writes the package tree as
+    # <packages>.
+    r.case("as one whose clone setup-package-clones creates in the tree it names, "
+           "not one to rename or remove",
+           any("setup-package-clones <packages>" in part
+               and "renamed" not in part and "removed" not in part
+               for part in parts("005-uncloned")), parts("005-uncloned"))
+    r.case("a folder with a makepkg.cnf in place of its makepkg.conf",
+           held("003-misnamed") == ["makepkg.cnf"], message or tail)
+    r.case("one with something beside its makepkg.conf",
+           held("003-noted") == ["NOTES, makepkg.conf"], message or tail)
+    r.case("and an empty one", held("003-emptied") == ["nothing"], message or tail)
+    r.case("a file named like a package directory, in place of its folder, with where "
+           "the setting goes",
+           any("/makepkg.conf" in part and "removed" not in part
+               for part in parts("002-filed")), message or tail)
+    r.case("and one named like the pieces in makepkg.conf.d, which no package directory matches",
+           any("/makepkg.conf" in part and "removed" not in part
+               for part in parts("002-confed.conf")), message or tail)
+    r.case("but not the folder of a package the tree has, holding its makepkg.conf alone",
+           "001-kept" not in named, message or tail)
+    r.case("nor the README directly in packages.d", "README" not in message, message or tail)
+    r.case("before any clone was pulled", git(kept, "rev-parse", "HEAD").stdout == head)
+    r.case("or anything built", not os.listdir(os.path.join(root, "builds")),
+           os.listdir(os.path.join(root, "builds")))
+
+
+def repository_case(r, root):
+    """The packages.d this repository ships."""
+    print("\nthe packages.d of this repository:")
+    link = os.path.join(root, "build-ditana-packages")
+    os.symlink(os.path.join(HERE, "build-ditana-packages"), link)
+    pipeline = load_pipeline(link)
+    shipped = os.path.realpath(os.path.join(HERE, "..", "packages.d"))
+    # docs/build-host.md starts the pipeline via a link within the package tree.
+    # Searched adjacent to the link, packages.d would be missing, and with it
+    # every setting it holds, without any sign of its absence.
+    r.case("is found beside the real script when the pipeline is started through a link",
+           os.path.realpath(pipeline.PACKAGE_SETTINGS) == shipped
+           and os.path.isdir(pipeline.PACKAGE_SETTINGS), pipeline.PACKAGE_SETTINGS)
+    # A run stops at a folder for which its tree lacks a corresponding
+    # directory. This finds the same error before it reaches a build host:
+    # a package renamed in packages.tsv but not in packages.d.
+    listed = pipeline.package_remotes()
+    unlisted = [name for name in sorted(os.listdir(shipped)) if name not in listed]
+    r.case("and has a folder only for directories packages.tsv lists", not unlisted, unlisted)
+    r.case("among them 001-hardened_malloc, with its makepkg.conf",
+           os.path.isfile(pipeline.package_settings("001-hardened_malloc")))
+    return pipeline
+
+
+def chroot_conf(root, pipeline, package_conf):
+    """What makepkg reads in the chroot, set up under root/etc: a
+    makepkg.conf in place of the chroot's, the pieces pacman installs beside
+    it, and package_conf where the build container has it bound. Returns the
+    path of that makepkg.conf.
+
+    The makepkg.conf is not a copy of the chroot's but five of the lines
+    makechrootpkg ends it with, among them the MAKEFLAGS of the host's
+    configuration, for which '-j4' stands. The pieces in /etc/makepkg.conf.d/
+    are copied from this host, which has the pacman the chroot has.
+    """
+    etc = os.path.join(root, "etc")
+    shutil.rmtree(etc, ignore_errors=True)
+    write(os.path.join(etc, "makepkg.conf"),
+          "BUILDDIR=/build\nPKGDEST=/pkgdest\nNPROC=''\nMAKEFLAGS='-j4'\nPACKAGER=''\n")
+    os.makedirs(os.path.join(etc, "makepkg.conf.d"))
+    for piece in glob.glob("/etc/makepkg.conf.d/*.conf"):
+        shutil.copy(piece, os.path.join(etc, "makepkg.conf.d"))
+    write(root + pipeline.CHROOT_PACKAGE_CONF, package_conf)
+    return os.path.join(etc, "makepkg.conf")
+
+
+def in_chroot(root, pipeline, package_conf, script, *args, **environment):
+    """Run script, with makepkg's configuration as the chroot has it, in an
+    environment as bare as makepkg's in the chroot, plus environment. Returns
+    what it printed as NAME=value, and its error output."""
+    result = subprocess.run(
+        ["bash", "-c", script, "in-chroot", chroot_conf(root, pipeline, package_conf), *args],
+        capture_output=True, text=True,
+        env={"PATH": os.environ["PATH"], "HOME": root, "LC_ALL": "C.UTF-8", **environment})
+    values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    return values, result.stderr.strip()
+
+
+def hardened_malloc_case(r, root, pipeline):
+    """What the makepkg.conf this repository ships for 001-hardened_malloc does
+    to the build, from makepkg's configuration loader to make."""
+    print("\nthe makepkg.conf of 001-hardened_malloc:")
+    shipped = read(pipeline.package_settings("001-hardened_malloc")) or ""
+    source = os.path.join(root, "hardened_malloc")
+    write(os.path.join(source, "config", "default.mk"), "CONFIG_NATIVE := true\n")
+    write(os.path.join(source, "config", "light.mk"), "CONFIG_NATIVE := true\n")
+    write(os.path.join(source, "Makefile"), MAKEFILE)
+
+    def native(values):
+        return ["-march=native" in values.get(variant, "") for variant in ("default", "light")]
+
+    values, error = in_chroot(root, pipeline, shipped, LOAD_AND_MAKE, source)
+    r.case("adds to the MAKEFLAGS the chroot's makepkg.conf ends with",
+           values.get("MAKEFLAGS") == "-j4 CONFIG_NATIVE=false", values or error)
+    r.case("and make then builds both variants without -march=native",
+           native(values) == [False, False] and "default" in values and "light" in values,
+           values or error)
+    # The control: absent the setting, the cut-down build still replicates the
+    # defect.
+    values, error = in_chroot(root, pipeline, "", LOAD_AND_MAKE, source)
+    r.case("which, without it, both variants get", native(values) == [True, True],
+           values or error)
+    # Why the setting goes through MAKEFLAGS: an assignment within a Makefile
+    # overrides a variable from the environment, even though it does not
+    # override one from make's command line or from the MAKEFLAGS variable.
+    values, error = in_chroot(root, pipeline, "", LOAD_AND_MAKE, source,
+                              CONFIG_NATIVE="false")
+    r.case("as they do with CONFIG_NATIVE=false in the environment only",
+           native(values) == [True, True], values or error)
+
+
+def order_case(r, root, pipeline):
+    """Where makepkg in the chroot reads a package's makepkg.conf among the
+    pieces pacman installs: after them, so that a package can override what
+    they set. makepkg reads those pieces in the order of their names, in the
+    chroot's locale, which is C.UTF-8."""
+    print("\nwhere makepkg in the chroot reads a package's makepkg.conf:")
+    pieces = sorted(glob.glob("/etc/makepkg.conf.d/*.conf"))
+    names = sorted({match.group(1) for piece in pieces
+                    for match in re.finditer(r"^\s*(?:export\s+)?([A-Za-z_]\w*)\+?=",
+                                             read(piece) or "", re.MULTILINE)})
+    if not names:
+        print("  skip this host has no /etc/makepkg.conf.d/*.conf to compare with")
+        return
+    package_conf = "".join(f'{name}="set by the package"\n' for name in names)
+    values, error = in_chroot(root, pipeline, package_conf, LOAD_AND_PRINT, *names)
+    overridden = {name: values.get(name) for name in names
+                  if values.get(name) != "set by the package"}
+    r.case(f"after the pieces pacman installs beside the chroot's makepkg.conf "
+           f"({', '.join(os.path.basename(p) for p in pieces)})",
+           not overridden, overridden or error)
+
+
+def main():
+    r = Report()
+    with tempfile.TemporaryDirectory() as root:
+        sudo_rule_case(r, root)
+    with tempfile.TemporaryDirectory() as root:
+        unprepared_host_case(r, root)
+    with tempfile.TemporaryDirectory() as root:
+        run_case(r, root)
+    with tempfile.TemporaryDirectory() as root:
+        stray_case(r, root)
+    with tempfile.TemporaryDirectory() as root:
+        pipeline = repository_case(r, root)
+        hardened_malloc_case(r, root, pipeline)
+        order_case(r, root, pipeline)
+
+    print(f"\n--- {r.checked - len(r.failures)} of {r.checked} checks passed")
+    if r.failures:
+        print(f"{len(r.failures)} failed: " + ", ".join(r.failures))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

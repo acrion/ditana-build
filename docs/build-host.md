@@ -44,11 +44,13 @@ The third point hinges on trust, and it is the sole item on this page that fails
 
 ## The chroot
 
-    setup-buildroot /path/to/packages          # escalates on its own
+    setup-buildroot /path/to/packages <build-user>   # escalates on its own
 
 It refuses to continue when the build user is not in `wheel`, and, on a host that holds the signing key, when the host's pacman keyring does not trust that key. Both would otherwise only surface inside a container, hours into a build.
 
-What it leaves behind: the chroot under `/var/lib/`, a package cache of its own under `/var/cache/`, `/etc/ditana/pacman-buildroot.conf` (the chroot's own pacman configuration, which is why the host's is never touched), the two `sudo` rules, `/etc/ditana/package-build.conf`, and an empty staging repository in the package tree.
+What it leaves behind: the chroot under `/var/lib/`, a package cache of its own under `/var/cache/`, `/etc/ditana/pacman-buildroot.conf` (the chroot's own pacman configuration, which is why the host's is never touched), the two `sudo` rules, `/var/lib/ditana-buildroot-package/` (owned by the build user; a package's settings from `packages.d/` are accessed by its build through this directory), `/etc/ditana/package-build.conf`, and an empty staging repository in the package tree.
+
+Run it again each time an update to this repository changes what it configures, particularly the `sudo` rules listed above. On a host where those rules are the build user’s sole passwordless `sudo` permission, a call that no longer matches is rejected without asking, and execution halts at the first package needing a rebuild. Elsewhere `sudo` accepts the call regardless, and the outdated rule remains undetected: on the build VM, where the build user has passwordless `sudo`, and in any location where aurto is installed, whose rule for `wheel` pins no arguments.
 
 The host's own `/etc/pacman.conf` needs the Ditana repository to be configured and synchronized as well. The review gate resolves newly added dependencies against the host, not against the chroot, and without it a dependency on another Ditana package looks unsatisfiable.
 

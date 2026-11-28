@@ -266,7 +266,17 @@ def run_pipeline(root, tree, script=None, manifest=None):
         pipeline = load_pipeline(script)
         if manifest:
             pipeline.MANIFEST = manifest
+        # The packages.d of this repository names package directories that
+        # these trees lack, and the run would terminate at those points before
+        # examining any hook. package-settings-test addresses the location
+        # where it is found.
+        pipeline.PACKAGE_SETTINGS = os.path.join(root, "packages.d")
         pipeline.BUILDROOT_CACHE = os.path.join(root, "buildroot-cache")
+        # Written by the pipeline itself, not via sudo, before each build. A
+        # regression that reached a build would otherwise write into the file
+        # read by the nightly run on this host.
+        pipeline.BUILDROOT_PACKAGE_CONF = os.path.join(root, "buildroot-package",
+                                                       "makepkg.conf")
         # The single step replaced: it runs pacman as root within this host's
         # chroot, and makes no inquiry regarding the clones present in the tree.
         pipeline.update_buildroot = lambda: None

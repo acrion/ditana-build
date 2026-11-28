@@ -25,6 +25,10 @@ BUILDROOT = "/var/lib/ditana-buildroot"
 BUILDROOT_PACMAN_CONF = "/etc/ditana/pacman-buildroot.conf"
 # The chroot's own package cache, ahead of the host's. See add_to_local_repo().
 BUILDROOT_CACHE = "/var/cache/ditana-buildroot"
+# A package's own makepkg.conf is accessed during the build via the first file,
+# and the build reads it as the second. See stage_package_conf().
+BUILDROOT_PACKAGE_CONF = "/var/lib/ditana-buildroot-package/makepkg.conf"
+CHROOT_PACKAGE_CONF = "/etc/makepkg.conf.d/zz-ditana-package.conf"
 
 # Where a finished package is staged so that the packages built after it can
 # depend on it. Inside the package tree, because the artefacts are hardlinked
@@ -454,12 +458,20 @@ def update_buildroot():
     the file below -- so without this a chroot created for one package tree
     would go on building against another tree's staging repository, silently
     and for as long as nobody looked inside the chroot.
+
+    The directory of BUILDROOT_PACKAGE_CONF is asked about here as well: it
+    is created by setup-buildroot too, and every build needs it, whether the
+    package has settings of its own or not.
     """
     root = os.path.join(BUILDROOT, "root")
-    if not os.path.isdir(root) or not os.path.exists(BUILDROOT_PACMAN_CONF):
+    package_conf_dir = os.path.dirname(BUILDROOT_PACKAGE_CONF)
+    if (not os.path.isdir(root) or not os.path.exists(BUILDROOT_PACMAN_CONF)
+            or not os.path.isdir(package_conf_dir)):
         raise RunAborted(
-            f"{root} or {BUILDROOT_PACMAN_CONF} is missing. Run setup-buildroot "
-            f"on this host before the first build.")
+            f"{root}, {BUILDROOT_PACMAN_CONF} or {package_conf_dir} is missing. "
+            f"Run setup-buildroot on this host: before the first build, and "
+            f"again after an update of this repository that adds to what it "
+            f"sets up.")
     print("--- Updating the build chroot...")
     result = subprocess.run(
         ["sudo", "-n", "arch-nspawn", "-C", BUILDROOT_PACMAN_CONF, root,
@@ -906,12 +918,171 @@ def run_reporting_output(command, cwd, what, env=None):
         raise RunAborted(f"{what}:\n" + "".join(lines).strip())
 
 
-def build_in_chroot(pkg_dir):
+# Settings a package needs for its own build, beside packages.tsv: a directory
+# for each package, named according to the directory names specified in
+# packages.tsv.
+PACKAGE_SETTINGS = os.path.normpath(os.path.join(HERE, "..", "packages.d"))
+
+
+def package_settings(pkg_name):
+    """The makepkg.conf packages.d/ holds for this package directory, if any."""
+    return os.path.join(PACKAGE_SETTINGS, pkg_name, "makepkg.conf")
+
+
+def check_package_settings(tree="."):
+    """Stop the run for a folder in packages.d/ that no build here reads.
+
+    A folder there holds settings for the package directory of the same name,
+    and the loop looks it up from the package's side. So when a package moves
+    to another group -- 001-x becomes 002-x -- its old folder is never asked
+    about again, and the setting falls away without a word. This looks from
+    the other side, once and before the loop, because the loop never reaches a
+    package directory that is not there.
+
+    The folder of a package that packages.tsv lists but this tree has no
+    clone of yet is named apart from those. What it lacks is the clone, which
+    setup-package-clones creates, and renaming or removing the folder, as a
+    left-over one is settled, would lose a setting the package is meant to
+    get.
+
+    A build reads one file of its folder, makepkg.conf, so a folder without
+    it, or with anything beside it, stops the run as well: a makepkg.cnf
+    would fall away just as silently. A file directly in packages.d/, a
+    README for instance, is no folder of settings and is passed over --
+    unless its name has the prefix of a package directory. packages.d/001-x
+    written where packages.d/001-x/makepkg.conf was meant, or a
+    packages.d/001-x.conf modelled on the pieces in /etc/makepkg.conf.d/,
+    would fall away without a word as well.
+
+    All of them are named, for the reason the preflights name every clone
+    they find.
+    """
+    try:
+        entries = sorted(os.listdir(PACKAGE_SETTINGS))
+    except FileNotFoundError:
+        return
+    tree = os.path.abspath(tree)
+    folders = [name for name in entries
+               if os.path.isdir(os.path.join(PACKAGE_SETTINGS, name))]
+    packages = {os.path.basename(d) for d in sorted_subdirs(tree)}
+    unmatched = [name for name in folders if name not in packages]
+    listed = package_remotes() if unmatched else {}
+    found = []
+
+    left_over = [name for name in unmatched if name not in listed]
+    if left_over:
+        found.append(
+            f"Folders in {PACKAGE_SETTINGS} that no package directory in {tree} "
+            f"matches:" + "".join(f"\n  {name}" for name in left_over) + "\n"
+            f"Settings there apply to the package directory of the same name, so "
+            f"these apply to nothing. A folder is renamed along with a package "
+            f"that moves to another group, and removed with one that leaves the "
+            f"build.")
+
+    uncloned = [name for name in unmatched if name in listed]
+    if uncloned:
+        found.append(
+            f"Folders in {PACKAGE_SETTINGS} for packages that packages.tsv lists "
+            f"but {tree} has no clone of yet:"
+            + "".join(f"\n  {name}" for name in uncloned) + "\n"
+            f"Their settings apply once the clone is there. "
+            f"setup-package-clones {tree} creates every clone that is missing.")
+
+    misfilled = []
+    for name in folders:
+        folder = os.path.join(PACKAGE_SETTINGS, name)
+        held = sorted(os.listdir(folder))
+        if held != ["makepkg.conf"] or not os.path.isfile(os.path.join(folder, "makepkg.conf")):
+            misfilled.append(f"\n  {name}: " + (", ".join(
+                entry + ("/" if os.path.isdir(os.path.join(folder, entry)) else "")
+                for entry in held) or "nothing"))
+    if misfilled:
+        found.append(
+            f"Folders in {PACKAGE_SETTINGS} that hold something other than a "
+            f"makepkg.conf alone:" + "".join(misfilled) + "\n"
+            f"A build reads the makepkg.conf of its folder and nothing else, so "
+            f"anything beside it or in its place applies to nothing.")
+
+    filed = [name for name in entries if name not in folders and PACKAGE_DIR.match(name)]
+    if filed:
+        found.append(
+            f"Files in {PACKAGE_SETTINGS} named like a package directory:"
+            + "".join(f"\n  {name}" for name in filed) + "\n"
+            f"A package's settings go in a folder named like its package "
+            f"directory, as {PACKAGE_SETTINGS}/<directory>/makepkg.conf, so "
+            f"these apply to nothing.")
+
+    if found:
+        raise RunAborted("\n\n".join(found))
+
+
+def package_conf_time(pkg_name):
+    """When this package's own makepkg.conf was last written here, or 0.
+
+    It counts for the decision to rebuild as the PKGBUILD does: an artefact
+    older than it was built without it.
+
+    Its modification time, though, where the PKGBUILD's commit time is taken.
+    The commit time of a file in this repository says when it was decided, and
+    the build host learns of it when this repository is pulled there, which
+    happens apart from the build. A package rebuilt in between, for whatever
+    reason, would then carry an artefact newer than the commit and built
+    without the setting, and nothing would ever rebuild it. The file is
+    written when it reaches this host -- by a pull, a checkout or an edit --
+    and nothing in the pipeline writes it afterwards, so its modification time
+    does not drift the way the PKGBUILD's does (see package_reference_time()).
+    """
+    try:
+        return os.path.getmtime(package_settings(pkg_name))
+    except OSError:
+        return 0
+
+
+def stage_package_conf(pkg_name):
+    """Put this package's own makepkg.conf where its chroot build reads it.
+
+    makechrootpkg binds BUILDROOT_PACKAGE_CONF into the copy of the chroot it
+    builds in, as CHROOT_PACKAGE_CONF, and makepkg there reads it after
+    /etc/makepkg.conf and after the pieces pacman installs beside it, whose
+    names sort before this one's. So a setting there is applied on top of the
+    chroot's own, and overrides it where both name the same variable.
+
+    The bind is part of the command the sudoers rule pins word for word, so it
+    happens for every build: a package without a makepkg.conf of its own, and
+    pkg_name None, get an empty file. Writing it before every build is what
+    keeps one package's settings out of the next package's build, and emptying
+    it afterwards keeps them out of anything that runs in between.
+
+    Nothing of it reaches the chroot's root, which every build is copied from.
+    The bind exists only inside the container, and the mount point it needs is
+    created in the copy, which -c replaces before each build. Nothing reaches
+    the clone either. An edit to its PKGBUILD is a local change this pipeline
+    did not make, at which revert_pipeline_edits() stops the run, and a file
+    placed beside it is removed by the `git clean -xfdf` before the build.
+    """
+    text = ""
+    if pkg_name is not None and os.path.isfile(package_settings(pkg_name)):
+        with open(package_settings(pkg_name)) as fh:
+            text = fh.read()
+    with open(BUILDROOT_PACKAGE_CONF, "w") as fh:
+        fh.write(text)
+    # makepkg accesses it within the chroot as builduser, possessing this
+    # user's uid, thus it would read the file regardless of the umask setting;
+    # 0644 merely assigns it the same mode as the pieces pacman installs
+    # beside it.
+    os.chmod(BUILDROOT_PACKAGE_CONF, 0o644)
+
+
+def build_in_chroot(pkg_name, pkg_dir):
     """Build one package in a snapshot of the clean chroot.
 
     -c starts from a fresh copy of the chroot root, -u lets that copy pick up
     what this run has already staged, which is what makes 002-* build against
-    001-*.
+    001-*. -D binds the package's own makepkg.conf into that copy; see
+    stage_package_conf().
+
+    pkg_name is the directory of the clone, which is what packages.d/ is keyed
+    by; pkg_dir is the directory of the PKGBUILD inside it.
 
     The host's own pacman.conf is deliberately not involved. Pointing it at the
     testing repository for the duration of a build is a system-wide change with
@@ -925,10 +1096,15 @@ def build_in_chroot(pkg_dir):
     dependency is the usual case -- leaves none at all, and then the tail
     collected here is the only evidence there is.
     """
-    run_reporting_output(
-        ["sudo", "-n", "makechrootpkg", "-c", "-u", "-r", BUILDROOT,
-         "--", "-f", "--noconfirm", "--needed"],
-        pkg_dir, f"{os.path.basename(pkg_dir)} did not build")
+    stage_package_conf(pkg_name)
+    try:
+        run_reporting_output(
+            ["sudo", "-n", "makechrootpkg", "-c", "-u", "-r", BUILDROOT,
+             "-D", f"{BUILDROOT_PACKAGE_CONF}:{CHROOT_PACKAGE_CONF}",
+             "--", "-f", "--noconfirm", "--needed"],
+            pkg_dir, f"{os.path.basename(pkg_dir)} did not build")
+    finally:
+        stage_package_conf(None)
 
 
 # The same variable release-to-production.sh honours, so that a second
@@ -1615,6 +1791,7 @@ def main():
                 print(f"(could not upload build history: {e})")
 
     try:
+        check_package_settings()
         srcdest_preflight()
         clone_preflight()
         # Before updating the chroot, so that it never synchronises a Ditana
@@ -1673,7 +1850,9 @@ def main():
 
                 should_process = True
                 if len(zst_files) > 0:
-                    reference_time = package_reference_time(dirpath, pkgbuild_path, dirpath)
+                    reference_time = max(
+                        package_reference_time(dirpath, pkgbuild_path, dirpath),
+                        package_conf_time(pkg_name))
                     all_packages_up_to_date = artefacts_are_current(
                         [(os.path.getmtime(z), os.path.exists(z + ".sig")) for z in zst_files],
                         reference_time,
@@ -1750,7 +1929,7 @@ def main():
                     # which package it was.
                     try:
                         prepare_sources(pkg_dir, pkg_name.endswith(("-git", "-svn", "-hg")))
-                        build_in_chroot(pkg_dir)
+                        build_in_chroot(pkg_name, pkg_dir)
                     except Exception as e:
                         run.capture_logs(pkg_name, pkg_dir)
                         # A RunAborted already reads as a sentence; anything

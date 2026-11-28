@@ -5,14 +5,19 @@
 #
 #     setup-buildroot /path/to/packages [build-user]
 #
-# Run once per build host, before the first build. Everything it creates is
-# outside the package tree except the staging repository, which has to be on
-# the same filesystem as the artefacts so that they can be hardlinked into it.
+# Run it on every build host before the first build, and once more after an
+# update to this repository that changes what it sets up: update_buildroot()
+# in bin/build-ditana-packages stops the run while the chroot, its
+# pacman.conf, or the directory for a package's own makepkg.conf is missing.
+# Everything it creates is outside the package tree except the staging
+# repository, which has to be on the same filesystem as the artefacts so that
+# they can be hardlinked into it.
 
 set -euo pipefail
 
 BUILDROOT=/var/lib/ditana-buildroot
 BUILDROOT_CACHE=/var/cache/ditana-buildroot
+PACKAGE_CONF_DIR=/var/lib/ditana-buildroot-package
 PACMAN_CONF=/etc/ditana/pacman-buildroot.conf
 BUILD_CONF=/etc/ditana/package-build.conf
 SUDOERS=/etc/sudoers.d/50-ditana-build
@@ -134,6 +139,13 @@ fi
 # directory belongs to the build user rather than to root.
 echo "--- Creating the chroot package cache $BUILDROOT_CACHE"
 install -d -m 755 -o "$build_user" -g "$(id -gn "$build_user")" "$BUILDROOT_CACHE"
+
+# The pipeline writes a package's own makepkg.conf from packages.d/ into this
+# directory just before the package's build and empties it afterwards, and the
+# makechrootpkg rule above binds the file into the build container. It is owned
+# by the build user for the same reason as the cache.
+echo "--- Creating $PACKAGE_CONF_DIR"
+install -d -m 755 -o "$build_user" -g "$(id -gn "$build_user")" "$PACKAGE_CONF_DIR"
 
 if [[ -d $BUILDROOT/root ]]; then
     # Its baked-in copy of the configuration may name a different package tree.

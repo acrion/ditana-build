@@ -11,13 +11,23 @@
 # different chroot, and so that a rule that no longer matches fails loudly:
 # the pipeline calls sudo with -n, which turns a mismatch into an immediate
 # error instead of a password prompt that would hang an unattended run until
-# its 20-hour timeout.
+# its 20-hour timeout. Both hold only when this file is the build user's sole
+# passwordless sudo grant. Elsewhere, sudo runs the call regardless, and a
+# mismatch goes unnoticed: on the build VM, where the build user has
+# passwordless sudo, and in any location where aurto is installed (see below
+# and docs/build-host.md).
 #
 # Both lines must stay in step with update_buildroot() and build_in_chroot()
 # in bin/build-ditana-packages.
+#
+# The -D in the second binds the file through which a package's own makepkg.conf
+# reaches its build. Its path is constant across every package, so that the line
+# names it rather than permitting any argument in that position. sudoers reads
+# an unescaped ':' as syntax; sudo compares the argument excluding the
+# backslash. bin/package-settings-test compares this line against the call.
 #
 # aurto ships an equivalent but unpinned rule for %wheel on the same machines.
 # Do not rely on it: a build host has to work without aurto installed.
 
 %wheel ALL=(ALL) NOPASSWD: /usr/bin/arch-nspawn -C /etc/ditana/pacman-buildroot.conf /var/lib/ditana-buildroot/root pacman -Syu --noconfirm
-%wheel ALL=(ALL) NOPASSWD: /usr/bin/makechrootpkg -c -u -r /var/lib/ditana-buildroot -- -f --noconfirm --needed
+%wheel ALL=(ALL) NOPASSWD: /usr/bin/makechrootpkg -c -u -r /var/lib/ditana-buildroot -D /var/lib/ditana-buildroot-package/makepkg.conf\:/etc/makepkg.conf.d/zz-ditana-package.conf -- -f --noconfirm --needed
