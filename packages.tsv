@@ -5,6 +5,11 @@
 # depends on another Ditana package belongs in a later group than the one that
 # provides it. See sorted_subdirs() in bin/build-ditana-packages.
 #
+# The fetch URLs also decide whether a package can execute a pre-build hook:
+# only one whose every URL listed here resides under git@github.com:acrion/ may
+# do so, and any hook in a different clone stops the run. Refer to
+# reject_foreign_pre_build_hook() in bin/build-ditana-packages.
+#
 # directory<TAB>remote-name<TAB>fetch-url
 001-auracle-git	origin	https://aur.archlinux.org/auracle-git.git
 001-b43-firmware	origin	https://aur.archlinux.org/b43-firmware.git

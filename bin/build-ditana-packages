@@ -1,9 +1,11 @@
 #!/usr/bin/env -S python -u
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import collections
+import contextlib
 import datetime
 import getpass
 import glob
+import io
 import json
 import os
 import re
@@ -42,7 +44,13 @@ REPO_DB = os.path.join(LOCAL_REPO, "ditana.db.tar.gz")
 # after the new keyring has had its grace period.
 SIGNING_KEY = "068EEA2A490B0C63AEAA3BCD3EC223A811077C09!"
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+# The script's directory, with the link through which it is typically invoked
+# resolved: docs/build-host.md executes ./build-ditana-packages within the
+# package tree. packages.tsv, the helpers, and libexec/ reside adjacent to the
+# real script, and os.path.abspath would look for them next to the link. What
+# belongs to the tree is instead located via the working directory -- see
+# LOCAL_REPO and RUN_RECORDS.
+HERE = os.path.dirname(os.path.realpath(__file__))
 REVIEW_GATE = os.path.join(HERE, "pkgbuild-review-gate")
 SRCDEST_PREFLIGHT = os.path.join(HERE, "makepkg-srcdest-preflight")
 CLONE_PREFLIGHT = os.path.join(HERE, "clone-preflight")
@@ -1188,9 +1196,202 @@ def find_pkgbuild(directory):
         print(f"------------ Single in {directory}")
         return pkgbuild_paths[0]
 
-def execute_pre_build_hook(pkg_dir):
+
+PRE_BUILD_HOOK = "pre-build-hook"
+MANIFEST = os.path.normpath(os.path.join(HERE, "..", "packages.tsv"))
+OWN_REMOTE_PREFIX = "git@github.com:acrion/"
+
+
+def package_remotes():
+    """The fetch URLs packages.tsv lists for each package directory.
+
+    >>> package_remotes.parse([
+    ...     "# directory<TAB>remote-name<TAB>fetch-url",
+    ...     "001-paru\\torigin\\thttps://aur.archlinux.org/paru.git",
+    ...     "",
+    ...     "001-hardened_malloc\\tacrion\\tgit@github.com:acrion/hardened_malloc_aur.git",
+    ...     "001-hardened_malloc\\torigin\\thttps://aur.archlinux.org/hardened_malloc.git",
+    ... ])
+    {'001-paru': ['https://aur.archlinux.org/paru.git'], '001-hardened_malloc': ['git@github.com:acrion/hardened_malloc_aur.git', 'https://aur.archlinux.org/hardened_malloc.git']}
+    """
+    with open(MANIFEST) as fh:
+        return package_remotes.parse(fh.read().splitlines())
+
+
+def _parse_package_remotes(lines):
+    remotes = {}
+    for line in lines:
+        if not line.strip() or line.startswith("#"):
+            continue
+        directory, _remote, url = line.split("\t")
+        remotes.setdefault(directory, []).append(url.strip())
+    return remotes
+
+
+package_remotes.parse = _parse_package_remotes
+
+
+def is_ours(urls):
+    """Whether a package with these remotes in packages.tsv is one of our own.
+
+    >>> is_ours(["git@github.com:acrion/ditana-assistant.git"])
+    True
+
+    Every remote has to be ours, not merely one of them. What the other one
+    carries still reaches the clone: 001-hardened_malloc follows our fork, and
+    what is pushed to the AUR comes in only through a merge into it -- but it
+    does come in, and a hook that arrives that way is one the review gate does
+    not look at:
+
+    >>> is_ours(["git@github.com:acrion/hardened_malloc_aur.git",
+    ...          "https://aur.archlinux.org/hardened_malloc.git"])
+    False
+
+    The organisation is matched as a whole, so an account whose name merely
+    begins with it is somebody else's:
+
+    >>> is_ours(["git@github.com:acrion-mirror/ditana-assistant.git"])
+    False
+
+    A clone packages.tsv does not list has no remotes there, and is not ours:
+
+    >>> is_ours([])
+    False
+    """
+    return bool(urls) and all(url.startswith(OWN_REMOTE_PREFIX) for url in urls)
+
+
+def reject_foreign_pre_build_hook(pkg_name, pkg_dir):
+    """Stop the run if a clone that is not ours carries a pre-build hook.
+
+    A hook is executed on this host, as the build user, outside the chroot,
+    and the review gate does not look at it: a commit that adds one and bumps
+    pkgrel passes. So only our own packages may run one, and which those are
+    is decided by packages.tsv rather than by the clone -- every remote listed
+    there for the package has to be under OWN_REMOTE_PREFIX, and a clone the
+    manifest does not list is not ours.
+
+    Any other clone that carries one stops the run, and the package is named.
+    Running the hook would hand this host to whoever can push to that remote;
+    passing over it would build a package whose PKGBUILD may rely on what the
+    hook stages. For the same reason the file counts whatever its mode, and as
+    a dangling symbolic link too: a hook that cannot run is still one the
+    PKGBUILD may have been written for.
+
+    pkg_name is the directory of the clone, which is what packages.tsv lists;
+    pkg_dir is the directory of the PKGBUILD inside it, where the hook lives.
+    """
+    hook = os.path.join(pkg_dir, PRE_BUILD_HOOK)
+    if not os.path.lexists(hook):
+        return
+    urls = package_remotes().get(pkg_name, [])
+    if is_ours(urls):
+        return
+    if urls:
+        listed = "packages.tsv lists it with " + ", ".join(
+            url for url in urls if not url.startswith(OWN_REMOTE_PREFIX))
+        settle = (
+            f"To settle it, read the hook, and then either move the package into "
+            f"a fork under {OWN_REMOTE_PREFIX}, with every remote of the clone and "
+            f"every line packages.tsv has for it pointing there, or take it out of "
+            f"the build -- its clone out of the tree, its lines out of packages.tsv "
+            f"-- once ditana-config no longer names it.")
+    else:
+        listed = "packages.tsv does not list it"
+        settle = "To settle it, add its line to packages.tsv, or remove the clone."
+    raise RunAborted(
+        f"{pkg_name} carries a {PRE_BUILD_HOOK} ({os.path.relpath(hook)}), and "
+        f"it is not one of our own packages: {listed}.\n"
+        f"A hook runs on this host, outside the chroot, and the review gate "
+        f"does not look at it, so it runs only for a package whose every remote "
+        f"in packages.tsv is under {OWN_REMOTE_PREFIX}. The hook was not run, and "
+        f"the package is not built without it either, since its PKGBUILD may rely "
+        f"on what the hook stages.\n"
+        f"{settle} Deleting the hook in the clone does not help: that is a local "
+        f"change this pipeline did not make, and the next run stops at it instead.")
+
+
+def foreign_hooks_besides(pkg_root):
+    """Which other clones already carry a hook that would stop the run, no pull.
+
+    The run stops at the first clone whose hook it refuses, so a second one
+    stays out of sight until the first is settled, and a third until the
+    second is -- the accumulation gate_stops_besides() describes for the gate.
+
+    Read-only for the same reason as there: the working trees are looked at as
+    they already are, and nothing is pulled. A clone this run has not reached
+    tonight is therefore named only if an earlier run already brought its hook
+    in, which is exactly the accumulation case.
+    """
+    found = []
+    for other in sorted_subdirs(os.path.dirname(os.path.abspath(pkg_root)) or "."):
+        if os.path.abspath(other) == os.path.abspath(pkg_root):
+            continue
+        try:
+            # find_pkgbuild() logs each directory it examines, and in this
+            # instance that would bury the message under two lines for
+            # every clone.
+            with contextlib.redirect_stdout(io.StringIO()):
+                pkgbuild = find_pkgbuild(other)
+            if pkgbuild:
+                reject_foreign_pre_build_hook(os.path.basename(other),
+                                              os.path.dirname(pkgbuild))
+        except RunAborted:
+            found.append(os.path.basename(other))
+        except Exception:
+            continue
+    return found
+
+
+def hooks_waiting_behind(pkg_root):
+    """The part of the stop message naming the other clones with a foreign hook.
+
+    >>> hooks_waiting_behind.render([])
+    ''
+    >>> print(hooks_waiting_behind.render(['005-b']))
+    <BLANKLINE>
+    <BLANKLINE>
+    One more clone that is not ours already carries a pre-build-hook:
+      005-b
+    Settling only the one above will stop the next run at it.
+    >>> print(hooks_waiting_behind.render(['005-b', '006-c']))
+    <BLANKLINE>
+    <BLANKLINE>
+    2 more clones that are not ours already carry a pre-build-hook:
+      005-b
+      006-c
+    Settling only the one above will stop the next run at the first of them.
+    """
+    return hooks_waiting_behind.render(foreign_hooks_besides(pkg_root))
+
+
+def _render_hooks_waiting(names):
+    if not names:
+        return ""
+    if len(names) == 1:
+        head = f"One more clone that is not ours already carries a {PRE_BUILD_HOOK}:"
+        tail = "Settling only the one above will stop the next run at it."
+    else:
+        head = (f"{len(names)} more clones that are not ours already carry a "
+                f"{PRE_BUILD_HOOK}:")
+        tail = ("Settling only the one above will stop the next run at the "
+                "first of them.")
+    return "\n\n" + head + "\n" + "\n".join(f"  {n}" for n in names) + "\n" + tail
+
+
+hooks_waiting_behind.render = _render_hooks_waiting
+
+
+def execute_pre_build_hook(pkg_name, pkg_dir):
+    """Run the pre-build hook of one of our own packages, if it has one.
+
+    The loop has already refused a foreign hook right after the pull. It is
+    refused here as well because this is the call that executes the file, and
+    whether a hook may run must not depend on who calls this.
+    """
+    reject_foreign_pre_build_hook(pkg_name, pkg_dir)
     pkg_dir = os.path.abspath(pkg_dir)
-    pre_build_hook = os.path.join(pkg_dir, "pre-build-hook")
+    pre_build_hook = os.path.join(pkg_dir, PRE_BUILD_HOOK)
 
     print(f"Current working directory: {os.getcwd()}")
     print(f"pkg_dir (absolute): {pkg_dir}")
@@ -1453,6 +1654,22 @@ def main():
                         run.package(pkg_name, "review-stopped", str(e),
                                     time.monotonic() - pkg_started)
                         raise
+                # Every clone, regardless of whether it is rebuilt tonight or
+                # not. The gate does not look at the hook, making this the sole
+                # location where a clone acquiring one is detected. Inspected
+                # only before a rebuild, a hook that arrived while its package
+                # stayed current would remain unremarked within the clone until
+                # a subsequent rebuild stopped there, long after the commit
+                # that brought it.
+                try:
+                    reject_foreign_pre_build_hook(pkg_name, pkg_dir)
+                except RunAborted as e:
+                    # Recorded as a stop at the gate is recorded, so that the
+                    # dashboard names the package where the night is held.
+                    stopped = RunAborted(str(e) + hooks_waiting_behind(dirpath))
+                    run.package(pkg_name, "review-stopped", str(stopped),
+                                time.monotonic() - pkg_started)
+                    raise stopped from None
 
                 should_process = True
                 if len(zst_files) > 0:
@@ -1519,7 +1736,7 @@ def main():
                     # the PKGBUILD refers to and .SRCINFO is derived from a
                     # PKGBUILD that can be read. git clean has just removed
                     # whatever the previous run staged.
-                    execute_pre_build_hook(pkg_dir)
+                    execute_pre_build_hook(pkg_name, pkg_dir)
                     subprocess.run(["makepkg", "--printsrcinfo"], cwd=pkg_dir, stdout=open(os.path.join(pkg_dir, ".SRCINFO"), 'w'), check=True)
 
                     # A package that fails has to leave the same trace as one

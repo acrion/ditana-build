@@ -1,0 +1,412 @@
+#!/usr/bin/env python
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Controls for the pre-build hook: which clones may run one, and what a hook
+in any other clone does to the run.
+
+A hook runs on the build host, outside the chroot, and the review gate does
+not look at it. So it runs only for our own packages -- those whose every
+remote in packages.tsv is under git@github.com:acrion/ -- and a hook in any
+other clone stops the run and names the package, instead of being run or
+passed over.
+
+The doctests in build-ditana-packages cover the decision about the remotes.
+What is built here is what a clone can carry, one run of the pipeline over a
+package tree in which a foreign clone has acquired a hook, and one run started
+through a link in the package tree, the way docs/build-host.md starts it.
+
+Run:  ./pre-build-hook-test
+"""
+
+import contextlib
+import glob
+import importlib.machinery
+import importlib.util
+import io
+import itertools
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+GATE = os.path.join(HERE, "pkgbuild-review-gate")
+
+# A hook that deposits a trace at the location of its execution, ensuring
+# that "it ran" is represented as a file rather than an exit status.
+HOOK = "#!/bin/sh\ntouch hook-ran\n"
+
+MANIFEST = (
+    "# directory<TAB>remote-name<TAB>fetch-url\n"
+    "001-own\torigin\tgit@github.com:acrion/own.git\n"
+    "002-foreign\torigin\thttps://aur.archlinux.org/foreign.git\n"
+    "001-own-in-subdir\torigin\tgit@github.com:acrion/own-in-subdir.git\n"
+    "004-mixed\tacrion\tgit@github.com:acrion/mixed.git\n"
+    "004-mixed\torigin\thttps://aur.archlinux.org/mixed.git\n"
+)
+
+os.environ.update(
+    GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.org",
+    GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.org",
+    GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null",
+)
+# The date of each commit the packages start from, ensuring that an
+# artefact written now is newer than all of them and the package is
+# considered current.
+IN_JANUARY = {"GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+              "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"}
+
+
+def load_pipeline(path=None):
+    loader = importlib.machinery.SourceFileLoader(
+        "build_ditana_packages", path or os.path.join(HERE, "build-ditana-packages"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def write(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fh:
+        fh.write(text)
+    os.chmod(path, mode)
+
+
+def git(cwd, *args, env=None):
+    return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True,
+                          env={**os.environ, **(env or {})}, check=True)
+
+
+class Report:
+    def __init__(self):
+        self.checked = 0
+        self.failures = []
+
+    def case(self, label, condition, detail=""):
+        self.checked += 1
+        if condition:
+            print(f"  ok   {label}")
+        else:
+            print(f"  FAIL {label}{': ' + str(detail) if detail else ''}")
+            self.failures.append(label)
+
+
+def hook_cases(r, root):
+    """What execute_pre_build_hook does with each kind of clone."""
+    pipeline = load_pipeline()
+    pipeline.MANIFEST = os.path.join(root, "packages.tsv")
+    write(pipeline.MANIFEST, MANIFEST)
+    fresh = itertools.count()
+
+    def package(name, hook=HOOK, mode=0o755, subdir=""):
+        # Each case is assigned its own directory. What decides is the name
+        # of the clone, passed separately as the loop passes it, allowing one
+        # name to support several cases.
+        pkg_dir = os.path.join(root, str(next(fresh)), name, subdir)
+        write(os.path.join(pkg_dir, "PKGBUILD"), "pkgname=x\npkgver=1\npkgrel=1\n")
+        if hook is not None:
+            write(os.path.join(pkg_dir, "pre-build-hook"), hook, mode)
+        return pkg_dir
+
+    def stop(name, pkg_dir):
+        """The message that stopped the run, or None if the hook was let through."""
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                pipeline.execute_pre_build_hook(name, pkg_dir)
+        except pipeline.RunAborted as e:
+            return str(e)
+        return None
+
+    def ran(pkg_dir):
+        return os.path.exists(os.path.join(pkg_dir, "hook-ran"))
+
+    print("a hook in one of our own packages:")
+    pkg = package("001-own")
+    said = stop("001-own", pkg)
+    r.case("does not stop the run", said is None, said)
+    r.case("and runs", ran(pkg))
+
+    # The shape the hook exists for: ditana-assistant keeps its PKGBUILD
+    # within packaging/arch/. packages.tsv lists the clone, not the
+    # directory containing the PKGBUILD, and looking up the latter would
+    # stop every run there.
+    pkg = package("001-own-in-subdir", subdir="packaging/arch")
+    said = stop("001-own-in-subdir", pkg)
+    r.case("runs beside a PKGBUILD in a subdirectory too", said is None and ran(pkg), said)
+
+    print("\na hook in a clone that is not ours:")
+    pkg = package("002-foreign")
+    said = stop("002-foreign", pkg)
+    r.case("stops the run", said is not None)
+    r.case("and names the package", said is not None and "002-foreign" in said, said)
+    r.case("and was not run", not ran(pkg))
+    # Examining the hook by itself achieves nothing, and deleting it in the
+    # clone, the most apparent choice, provides no relief either. Thus, the
+    # message says what settles the stop: a fork that makes the package ours,
+    # or a package that is no longer built.
+    said = said or ""
+    r.case("and offers a fork under git@github.com:acrion/ to make it ours",
+           "fork under git@github.com:acrion/" in said, said)
+    r.case("or taking it out of the build once ditana-config no longer names it",
+           "take it out of the build" in said
+           and "once ditana-config no longer names it" in said, said)
+    r.case("and says that deleting the hook in the clone does not help",
+           "Deleting the hook in the clone does not help" in said, said)
+
+    # 001-hardened_malloc has this shape: a fork of ours beside its AUR
+    # origin. The message names the remote that decides, which is the one a
+    # person must examine.
+    pkg = package("004-mixed")
+    said = stop("004-mixed", pkg) or ""
+    r.case("one remote elsewhere is enough, and the message names it",
+           "https://aur.archlinux.org/mixed.git" in said
+           and "git@github.com:acrion/mixed.git" not in said and not ran(pkg), said)
+
+    pkg = package("001-unlisted")
+    said = stop("001-unlisted", pkg)
+    r.case("a clone packages.tsv does not list is not ours either",
+           said is not None and "does not list it" in said and not ran(pkg), said)
+    # What such a clone lacks first is its line in packages.tsv, unless it has
+    # no reason to be in the tree at all.
+    r.case("and is to get its line there or be removed",
+           "add its line to packages.tsv, or remove the clone" in (said or ""), said)
+
+    # A hook cannot execute without the executable bit, yet allowing the
+    # package to proceed would amount to passing over the hook, which is
+    # the other thing a foreign one must not get.
+    pkg = package("002-foreign", mode=0o644)
+    r.case("a hook that is not executable stops the run as well",
+           stop("002-foreign", pkg) is not None)
+
+    pkg = package("002-foreign", hook=None)
+    os.symlink("nowhere", os.path.join(pkg, "pre-build-hook"))
+    r.case("and so does one that is a dangling symbolic link",
+           stop("002-foreign", pkg) is not None)
+
+    # The control: a foreign clone is halted due to its hook, not because of its
+    # foreign status, or else every AUR clone in the tree would stop the run.
+    pkg = package("002-foreign", hook=None)
+    said = stop("002-foreign", pkg)
+    r.case("a clone that is not ours and carries no hook goes on as before", said is None, said)
+
+
+def shipped_manifest_case(r):
+    print("\nthe packages.tsv this repository ships:")
+    # 003-ditana-assistant is the package that carries a hook at present. If the
+    # manifest ceased to regard it as ours, each run would halt at that point.
+    pipeline = load_pipeline()
+    urls = pipeline.package_remotes().get("003-ditana-assistant", [])
+    r.case("counts 003-ditana-assistant, which carries a hook, as ours",
+           pipeline.is_ours(urls), urls)
+
+
+def recipe(pkgname, hook=False, subdir=""):
+    """The files of a package clone: a PKGBUILD, in subdir if given, and a hook
+    beside it if asked for."""
+    files = {os.path.join(subdir, "PKGBUILD"):
+                 (f"pkgname={pkgname}\npkgver=1\npkgrel=1\narch=(any)\n", 0o644),
+             ".gitignore": ("*.zst\n", 0o644)}
+    if hook:
+        files[os.path.join(subdir, "pre-build-hook")] = (HOOK, 0o755)
+    return files
+
+
+def make_clone(root, name, files, subdir=""):
+    """An upstream with one commit from January, its clone in the tree, and a
+    package in the clone built after that commit, beside its PKGBUILD in
+    subdir."""
+    upstream = os.path.join(root, "remotes", name)
+    os.makedirs(upstream)
+    git(upstream, "init", "--quiet", "--initial-branch=master")
+    for path, (text, mode) in files.items():
+        write(os.path.join(upstream, path), text, mode)
+    git(upstream, "add", "-A")
+    git(upstream, "commit", "--quiet", "-m", "initial", env=IN_JANUARY)
+    clone = os.path.join(root, "tree", name)
+    subprocess.run(["git", "clone", "--quiet", upstream, clone],
+                   capture_output=True, text=True, check=True)
+    write(os.path.join(clone, subdir, f"{name[4:]}-1-1-any.pkg.tar.zst"), "artefact\n")
+    return upstream, clone
+
+
+def run_pipeline(root, tree, script=None, manifest=None):
+    """main() of the pipeline loaded from script, run in tree as a build-only
+    host runs it. Returns the exit status, the run record and the tail of what
+    the run printed. manifest replaces the packages.tsv the pipeline finds by
+    itself."""
+    # Every tool that would build anything declines, and repo-add accepts,
+    # because each current package is staged with it. Every package in these
+    # trees is up to date, so a run that got past a hook it ought to have
+    # refused would produce no build and end with exit 0, just like any other:
+    # it is the checks of each case that catch it. The stubs ensure only that a
+    # run which did start a build fails before reaching the real tools.
+    stubs = os.path.join(root, "stubs")
+    for tool in ("sudo", "makepkg"):
+        write(os.path.join(stubs, tool),
+              f"#!/bin/sh\necho '{tool} was reached' >&2\nexit 1\n", 0o755)
+    write(os.path.join(stubs, "repo-add"), "#!/bin/sh\nexit 0\n", 0o755)
+    # notify() reaches ditana-notify, which on a workstation having a
+    # transport set up acts as a push to a phone. An empty NOTIFY_COMMAND
+    # serves as its "nothing configured" case: the message is printed and
+    # goes nowhere.
+    write(os.path.join(root, "maintenance.conf"), 'NOTIFY_COMMAND=""\n')
+    # No servers: whatever reaches an upload halts and names the
+    # missing setting instead.
+    write(os.path.join(root, "package-build.conf"), "# no servers here\n")
+    environment = dict(os.environ)
+    os.environ["PATH"] = stubs + os.pathsep + os.environ["PATH"]
+    os.environ["DITANA_MAINTENANCE_CONF"] = os.path.join(root, "maintenance.conf")
+    os.environ["DITANA_BUILD_CONF"] = os.path.join(root, "package-build.conf")
+
+    started_in = os.getcwd()
+    os.chdir(tree)
+    out = io.StringIO()
+    try:
+        pipeline = load_pipeline(script)
+        if manifest:
+            pipeline.MANIFEST = manifest
+        pipeline.BUILDROOT_CACHE = os.path.join(root, "buildroot-cache")
+        # The single step replaced: it runs pacman as root within this host's
+        # chroot, and makes no inquiry regarding the clones present in the tree.
+        pipeline.update_buildroot = lambda: None
+        sys.argv = ["build-ditana-packages", "--build-only"]
+        with contextlib.redirect_stdout(out):
+            try:
+                pipeline.main()
+                code = 0
+            except SystemExit as e:
+                code = e.code
+    finally:
+        os.chdir(started_in)
+        os.environ.clear()
+        os.environ.update(environment)
+
+    records = [f for f in glob.glob(os.path.join(tree, "build-runs", "*.json"))
+               if not f.endswith("index.json")]
+    record = {}
+    if len(records) == 1:
+        with open(records[0]) as fh:
+            record = json.load(fh)
+    return code, record, out.getvalue()[-1500:]
+
+
+def loop_case(r, root):
+    """One run of the pipeline, over a tree in which a foreign clone that is
+    not going to be rebuilt has just pulled a hook."""
+    print("\na run whose foreign clone pulls a hook while its package stays current:")
+    tree = os.path.join(root, "tree")
+    make_clone(root, "001-own", recipe("own", hook=True))
+    # The shape of 003-ditana-assistant, as in hook_cases(), here with the
+    # loop performing the lookup: it is the loop that must locate the clone
+    # within packages.tsv instead of relying on the directory of its
+    # PKGBUILD.
+    make_clone(root, "001-own-in-subdir",
+               recipe("own-in-subdir", hook=True, subdir="packaging/arch"),
+               subdir="packaging/arch")
+    upstream, clone = make_clone(root, "002-foreign", recipe("foreign"))
+    # Clones the run does not reach tonight, for the message to name or omit.
+    # A prior night brought a hook into 004-mixed and 005-unlisted, neither of
+    # which belong to us, and 003-plain contains none. 004-mixed has advanced
+    # upstream since, so a pull would move its HEAD.
+    make_clone(root, "003-plain", recipe("plain"))
+    mixed_upstream, mixed = make_clone(root, "004-mixed", recipe("mixed", hook=True))
+    make_clone(root, "005-unlisted", recipe("unlisted", hook=True))
+    write(os.path.join(mixed_upstream, "README"), "moved on\n")
+    git(mixed_upstream, "add", "-A")
+    git(mixed_upstream, "commit", "--quiet", "-m", "move on")
+    mixed_head = git(mixed, "rev-parse", "HEAD").stdout
+
+    # The review state an earlier night leaves behind is created, so that
+    # the gate reviews the commit below rather than taking it as its
+    # starting point.
+    subprocess.run([GATE, clone], capture_output=True, text=True, check=True)
+    # The commit leaves the PKGBUILD alone, which is why the package stays
+    # current: only the files that reach makepkg determine its date. The
+    # gate passes such a commit, and would also pass it with a pkgrel
+    # bump.
+    write(os.path.join(upstream, "pre-build-hook"), HOOK, 0o755)
+    git(upstream, "add", "-A")
+    git(upstream, "commit", "--quiet", "-m", "add a pre-build hook")
+
+    manifest = os.path.join(root, "packages.tsv")
+    write(manifest, MANIFEST)
+    code, record, tail = run_pipeline(root, tree, manifest=manifest)
+    message = record.get("message", "")
+    status = {p["name"]: p["status"] for p in record.get("packages", [])}
+    named = [line.strip() for line in message.splitlines() if line.startswith("  ")]
+
+    r.case("the run stops", code == 1, f"exit {code}\n{tail}")
+    r.case("and is recorded as held back", record.get("outcome") == "held-back",
+           record.get("outcome"))
+    r.case("at the foreign clone, by name, for its hook",
+           "002-foreign" in message and "not one of our own packages" in message,
+           message or tail)
+    # Without an entry, the dashboard would show a night held back with no
+    # package at all, whereas a stop at the gate names the package it is
+    # holding.
+    r.case("which the record lists as stopped by review, as it lists a stop at the gate",
+           status.get("002-foreign") == "review-stopped", record.get("packages"))
+    r.case("while our own clone ahead of it, hook and all, went through as current",
+           status.get("001-own") == "current", record.get("packages"))
+    r.case("and so did ours whose hook sits beside a PKGBUILD in packaging/arch/",
+           status.get("001-own-in-subdir") == "current", record.get("packages"))
+
+    print("and what its message says about the other clones:")
+    r.case("it names every one that is not ours and already carries a hook",
+           "004-mixed" in named and "005-unlisted" in named, named)
+    r.case("but none of ours, though they carry one as well",
+           "001-own" not in named and "001-own-in-subdir" not in named, named)
+    r.case("and none without a hook", "003-plain" not in named, named)
+    head_after = git(mixed, "rev-parse", "HEAD").stdout
+    r.case("and nothing was pulled to find them", head_after == mixed_head,
+           f"004-mixed moved from {mixed_head.strip()} to {head_after.strip()}")
+
+
+def link_case(r, root):
+    """One run started the way docs/build-host.md starts it, through a link to
+    the pipeline in the package tree."""
+    print("\na run started through a link in the package tree:")
+    tree = os.path.join(root, "tree")
+    # 003-ditana-assistant as it stands: ours via the packages.tsv this
+    # repository ships, with its PKGBUILD and hook located in packaging/arch/.
+    # Nothing resides alongside the link, and there is no packages.tsv above the
+    # tree.
+    make_clone(root, "003-ditana-assistant",
+               recipe("ditana-assistant", hook=True, subdir="packaging/arch"),
+               subdir="packaging/arch")
+    link = os.path.join(tree, "build-ditana-packages")
+    os.symlink(os.path.join(HERE, "build-ditana-packages"), link)
+    # Loaded via the link, the module receives the __file__ value that the
+    # script's initiation through the link provides, and the pipeline must
+    # locate packages.tsv independently.
+    code, record, tail = run_pipeline(root, tree, script=link)
+    status = {p["name"]: p["status"] for p in record.get("packages", [])}
+
+    r.case("completes, with the helpers found beside the real script",
+           code == 0 and record.get("outcome") == "built",
+           f"exit {code}\n{record.get('message') or tail}")
+    r.case("and packages.tsv as well, by which the hook of 003-ditana-assistant is ours",
+           status.get("003-ditana-assistant") == "current",
+           record.get("message") or tail)
+
+
+def main():
+    r = Report()
+    with tempfile.TemporaryDirectory() as root:
+        hook_cases(r, root)
+    shipped_manifest_case(r)
+    with tempfile.TemporaryDirectory() as root:
+        loop_case(r, root)
+    with tempfile.TemporaryDirectory() as root:
+        link_case(r, root)
+
+    print(f"\n--- {r.checked - len(r.failures)} of {r.checked} checks passed")
+    if r.failures:
+        print(f"{len(r.failures)} failed: " + ", ".join(r.failures))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

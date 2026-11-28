@@ -38,6 +38,7 @@ half days. That is the price of the guarantee, not a defect.
 |---|---|
 | `bin/build-ditana-packages` | The pipeline: pull, review, decide, build, sign, upload, `repo-add` |
 | `bin/signing-keys-test` | Controls for the upstream signing keys a package names: only keys currently held by the host are refreshed, and a source signed using any different key halts the run with the command that imports it |
+| `bin/pre-build-hook-test` | Controls for the pre-build hook: it runs for a package of our own, and a hook in any other clone stops the run by name, regardless of whether that package is due to be rebuilt |
 | `bin/publish-ditana-build` | Signs and publishes what a keyless build host produced, and releases it |
 | `bin/pkgbuild-review-gate` | Classifies what each `git pull` brought in; stops the run for anything not safe by construction |
 | `bin/pkgbuild-review-gate-test` | 44 test scenarios for the gate – 30 malicious attempts, 14 harmless modifications |
@@ -138,6 +139,14 @@ sources on the host first (`makepkg --verifysource`, or `makepkg -od
 --noprepare` for VCS packages). Without that, no checksum and no source
 signature would be verified anywhere, and the gate's rule that a checksum may
 only change together with a version would be guarding nothing.
+
+## The pre-build hook, for our own packages only
+
+A package directory may carry an executable `pre-build-hook` beside its PKGBUILD. When the package is about to undergo rebuilding, the pipeline executes it within that directory before generating `.SRCINFO`, enabling it to stage what the PKGBUILD needs from elsewhere in the clone: the chroot accesses only the PKGBUILD’s directory and nothing located above it. ditana-assistant, whose PKGBUILD lives in `packaging/arch/`, uses this method to stage its sources from the repository’s root.
+
+The hook runs on the build host, under the build user and outside the chroot, and the review gate does not look at it – a commit that adds one and bumps `pkgrel` passes. Thus, it runs exclusively for our own packages: those for which every remote in `packages.tsv` resides under `git@github.com:acrion/`. Any other clone – an AUR clone, `001-hardened_malloc` with its second remote on the AUR, or a clone not listed in `packages.tsv` – that carries a file of that name halts the run, irrespective of the file’s mode, and the package is named, alongside every other clone already in that state. This check occurs after every pull, regardless of whether the package is scheduled for rebuild, and the hook is neither executed nor passed over: executing it would hand the build host to anyone able to push to that remote, and passing over it would build a package whose PKGBUILD might depend on what the hook stages.
+
+Such a stop is settled by hand. Examine the hook, and then either move the package into a fork under `git@github.com:acrion/`, ensuring every remote of the clone and every line `packages.tsv` contains for it points there, or remove it from the build – its clone from the tree, its lines from `packages.tsv` – once ditana-config no longer names it. A clone not listed in `packages.tsv` either acquires a line there or is eliminated. Removing the hook within the clone is ineffective: that is a local change the pipeline did not make, and the next run will halt at it instead.
 
 ## What a built package is checked for
 
