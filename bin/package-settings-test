@@ -11,7 +11,9 @@ host's AVX2 and BMI2 instructions into the library.
 A package that packages.tsv lists and the tree has no clone of stops the run
 before packages.d is looked at, so that a folder it may already have there is
 never taken for one left over from a package that moved or left the build.
-That stop is controlled here as well.
+That stop is controlled here as well, and so is the one after it, for a clone
+that packages.tsv has no line for or whose branch follows a remote that is
+not, by name and URL, one of its lines there.
 
 The chroot build needs root and does not happen here. sudo is replaced by a
 stub on PATH that keeps what makechrootpkg was told and what the file bound
@@ -254,9 +256,12 @@ def settings(root, name, text, written=None):
 
 
 def packages_tsv(root, names):
-    """root/packages.tsv, listing each of names as a package from the AUR."""
+    """root/packages.tsv, listing each of names with the remote its clone
+    follows as make_clone() makes it: origin, at the upstream in root/remotes.
+    A run stops before the first package for a clone that pulls from anywhere
+    else."""
     path = os.path.join(root, "packages.tsv")
-    write(path, "".join(f"{name}\torigin\thttps://aur.archlinux.org/{name[4:]}.git\n"
+    write(path, "".join(f"{name}\torigin\t{os.path.join(root, 'remotes', name)}\n"
                         for name in names))
     return path
 
@@ -450,7 +455,8 @@ def run_case(r, root):
     write(bound, 'MAKEFLAGS+=" LEFT=over"\n')
     # Listing these four and no other, as a host's packages.tsv lists the
     # clones of its tree. The one this repository ships lists packages this
-    # tree has no clone of, and the run would stop before the first package.
+    # tree has no clone of, and none at the URL these clones pull from, and
+    # the run would stop before the first package.
     manifest = packages_tsv(root, ("001-plain", "002-tuned", "003-settled", "004-in-subdir"))
 
     code, record, tail = run_pipeline(root, manifest=manifest)
@@ -637,12 +643,19 @@ def uncloned_case(r, root):
            "setup-package-clones <packages>" in message, message or tail)
     # A package that moved to another group is listed under its new directory
     # while its clone is still in the tree under the old one. The call above
-    # would create a second clone beside it, and the loop would build both.
+    # would create a second clone beside it, and the old one, which
+    # packages.tsv no longer lists, would stop the next run. Until the run
+    # checked for a clone without a line, the loop built both, and the stop
+    # gave that as its reason.
     r.case("or, for a package that moved to another group, its old clone to rename "
            "rather than a new one to create",
            "moved to another group" in message
            and "rename its old clone instead of creating a new one" in message,
            message or tail)
+    r.case("since beside a new one the old one would stop the next run, as a clone "
+           "packages.tsv has no line for",
+           "the old one would stop the next run, as a clone packages.tsv has no line for"
+           in message, message or tail)
     # The review gate keeps the commit it last accepted under the name of the
     # directory, and accepts a directory it has no entry for as it stands, so
     # a clone renamed without its entry would have everything upstream
@@ -699,6 +712,272 @@ def uncloned_settings_case(r, root):
     r.case("and the one with a folder once, not again as a folder to rename or remove",
            named.count("005-uncloned-tuned") == 1 and LEFT_OVER_ADVICE not in message,
            message or tail)
+
+
+def elsewhere_case(r, root):
+    """One run over a tree whose clones do not all pull from where packages.tsv
+    says: one whose line has moved to another URL since the clone was made,
+    one that follows the URL of its line under another name, one that follows
+    the URL packages.tsv lists for another clone, one whose URL git's
+    configuration rewrites, one packages.tsv has no line for, one whose branch
+    follows a remote packages.tsv does not list while another of its remotes
+    is its line, and one whose URL carries credentials. Beside them, clones
+    the stop has nothing to say about: one following the second of its two
+    lines, and one with a remote packages.tsv does not list beside the one its
+    branch follows.
+
+    setup-package-clones adds what is missing, but changes neither the fetch
+    URL of a remote a clone already has nor the remote its branch follows, so
+    until the run checked for this, a clone made after an older packages.tsv
+    went on pulling from wherever it always did, and the loop built every
+    clone it found, listed or not, without a word.
+
+    Every clone here can be fetched from the remote it follows and updated
+    from it, so that clone-preflight, which comes later, lets a run that got
+    past this stop go on into the loop, where its pulls and builds leave a
+    trace."""
+    print("\na run over a tree with clones that do not pull from where packages.tsv says:")
+    remotes = os.path.join(root, "remotes")
+    # Its line has moved to another URL since the clone was made. The first
+    # clone within the tree, with a commit to pull, so that a check made only
+    # once the loop has begun would leave a trace.
+    repointed_upstream, repointed = make_clone(root, "001-repointed", artefact_time=MARCH)
+    write(os.path.join(repointed_upstream, "README"), "moved on\n")
+    git(repointed_upstream, "add", "-A")
+    git(repointed_upstream, "commit", "--quiet", "-m", "move on")
+    head = git(repointed, "rev-parse", "HEAD").stdout
+    # packages.tsv lists its URL under the name aur.
+    make_clone(root, "002-renamed", artefact_time=MARCH)
+    # Following the second of the two lines packages.tsv has for it.
+    _, second = make_clone(root, "003-second", artefact_time=MARCH)
+    git(second, "remote", "rename", "origin", "upstream")
+    # Following its line, with a remote beside it that the pipeline never
+    # fetches. Never built, so that a run which got past the check would build
+    # it, and the stub would indicate as much.
+    extra_upstream, extra = make_clone(root, "004-extra")
+    git(extra, "remote", "add", "fork", os.path.join(remotes, "fork"))
+    make_clone(root, "005-unlisted", artefact_time=MARCH)
+    # Made from the URL packages.tsv lists for 004-extra, as a clone is that
+    # was set up from a neighbour's line.
+    swapped = os.path.join(root, "tree", "006-swapped")
+    subprocess.run(["git", "clone", "--quiet", extra_upstream, swapped],
+                   capture_output=True, text=True, check=True)
+    write(os.path.join(swapped, "extra-1-1-any.pkg.tar.zst"), "artefact\n")
+    os.utime(os.path.join(swapped, "extra-1-1-any.pkg.tar.zst"), (MARCH, MARCH))
+    # Its remote holds the URL packages.tsv lists, and git's configuration
+    # rewrites that URL to a mirror of its upstream, which is where git
+    # fetches from.
+    rewritten_upstream, rewritten = make_clone(root, "007-rewritten", artefact_time=MARCH)
+    mirror = os.path.join(remotes, "mirror")
+    subprocess.run(["git", "clone", "--quiet", "--bare", rewritten_upstream, mirror],
+                   capture_output=True, text=True, check=True)
+    git(rewritten, "config", f"url.{mirror}.insteadOf", rewritten_upstream)
+    # The shape of 001-hardened_malloc on a host that cloned it while
+    # packages.tsv listed our fork first: its branch follows the fork, under
+    # the name acrion, and origin, the line packages.tsv kept once the fork's
+    # was taken out, is there beside it.
+    forked_upstream, forked = make_clone(root, "008-forked", artefact_time=MARCH)
+    fork = os.path.join(remotes, "008-forked-fork")
+    subprocess.run(["git", "clone", "--quiet", "--bare", forked_upstream, fork],
+                   capture_output=True, text=True, check=True)
+    git(forked, "remote", "rename", "origin", "acrion")
+    git(forked, "remote", "set-url", "acrion", fork)
+    git(forked, "remote", "add", "origin", forked_upstream)
+    # Its remote holds a URL with a user name and a token in it, as a clone
+    # made by hand from such a URL does, and git fetches from it as from the
+    # path packages.tsv lists.
+    credentialed_upstream, credentialed = make_clone(root, "009-credentialed",
+                                                     artefact_time=MARCH)
+    token = "not-a-real-token-4711"
+    git(credentialed, "remote", "set-url", "origin",
+        f"file://ci-bot:{token}@localhost{credentialed_upstream}")
+    lines = [
+        ("001-repointed", "origin", os.path.join(remotes, "001-repointed-new")),
+        ("002-renamed", "aur", os.path.join(remotes, "002-renamed")),
+        ("003-second", "origin", os.path.join(remotes, "003-second-fork")),
+        ("003-second", "upstream", os.path.join(remotes, "003-second")),
+        ("004-extra", "origin", os.path.join(remotes, "004-extra")),
+        ("006-swapped", "origin", os.path.join(remotes, "006-swapped")),
+        ("007-rewritten", "origin", os.path.join(remotes, "007-rewritten")),
+        ("008-forked", "origin", os.path.join(remotes, "008-forked")),
+        ("009-credentialed", "origin", os.path.join(remotes, "009-credentialed")),
+    ]
+    manifest = os.path.join(root, "packages.tsv")
+    write(manifest, "".join("\t".join(line) + "\n" for line in lines))
+
+    code, record, tail = run_pipeline(root, manifest=manifest)
+    message = record.get("message", "")
+    named = {}
+    for part in message.split("\n\n"):
+        for line in part.splitlines():
+            if line.startswith("  "):
+                name, _, contents = line.strip().partition(": ")
+                named[name] = (contents, part)
+
+    def shown(name, pattern):
+        """Whether the line naming name reads as pattern. The record writes a
+        path below the home directory as <home>/..., so an upstream is matched
+        by its path from /remotes/ on."""
+        return re.fullmatch(pattern, named.get(name, ("", ""))[0]) is not None
+
+    elsewhere_part = named.get("001-repointed", ("", ""))[1]
+    unlisted_part = named.get("005-unlisted", ("", ""))[1]
+
+    r.case("the run stops", code == 1, f"exit {code}\n{tail}")
+    r.case("and is recorded as held back", record.get("outcome") == "held-back",
+           record.get("outcome"))
+    r.case("naming every clone that pulls from a remote packages.tsv does not list for it, "
+           "not only the first",
+           all(name in named for name in
+               ("001-repointed", "002-renamed", "006-swapped", "007-rewritten")),
+           message or tail)
+    r.case("and the clone packages.tsv has no line for", "005-unlisted" in named,
+           message or tail)
+    r.case("but none that follows one of its lines, the second of two as well, whatever "
+           "other remotes it has",
+           "003-second" not in named and "004-extra" not in named, message or tail)
+    # The other way round: a check satisfied by any of a clone's remotes being
+    # one of its lines would let 001-hardened_malloc go on building from our
+    # fork, for as long as its origin was there beside it.
+    r.case("and one whose branch follows a remote packages.tsv does not list, though another "
+           "of its remotes is one of its lines",
+           shown("008-forked", r"follows acrion \S*/remotes/008-forked-fork, "
+                               r"packages\.tsv lists origin \S*/remotes/008-forked"),
+           message or tail)
+    r.case("with the remote each follows, by name and URL, and the lines packages.tsv has for it",
+           shown("001-repointed", r"follows origin \S*/remotes/001-repointed, "
+                                  r"packages\.tsv lists origin \S*/remotes/001-repointed-new")
+           and shown("002-renamed", r"follows origin \S*/remotes/002-renamed, "
+                                    r"packages\.tsv lists aur \S*/remotes/002-renamed"),
+           message or tail)
+    r.case("the URL being the one git fetches from, where git's configuration rewrites "
+           "the one the remote holds",
+           shown("007-rewritten", r"follows origin \S*/remotes/mirror\b.*"), message or tail)
+    # Given alone, the URL git fetches from would leave the line contradicting
+    # what the clone's remote holds, and git remote set-url, the advice for a
+    # URL that has moved, would change nothing.
+    r.case("with the URL the remote holds beside it, the one rewritten",
+           shown("007-rewritten", r"follows origin \S*/remotes/mirror "
+                                  r"\(rewritten from \S*/remotes/007-rewritten\), "
+                                  r"packages\.tsv lists origin \S*/remotes/007-rewritten"),
+           message or tail)
+    r.case("and that it is the rule rewriting it that has to go, as git remote set-url "
+           "changes only the URL the remote holds",
+           "url.<base>.insteadOf rule" in elsewhere_part
+           and "it is the rule that has to go: git remote set-url changes the URL the remote "
+               "holds, not what the rule makes of it" in elsewhere_part, message or tail)
+    # The stop goes to the push service as it stands, and RunRecord.SCRUB,
+    # which reaches only the record, lets a URL through. packages.tsv never
+    # carries credentials, so a clone whose URL does is always one it names.
+    r.case("leaving out the credentials a URL carries",
+           shown("009-credentialed", r"follows origin file://<credentials>@localhost\S*/remotes/"
+                                     r"009-credentialed, packages\.tsv lists origin "
+                                     r"\S*/remotes/009-credentialed"),
+           message or tail)
+    printed = read(os.path.join(root, "run.log")) or ""
+    r.case("nowhere in the record, nor in what the run prints, which the push carries as it "
+           "stands", token not in message and token not in printed, printed[-1500:])
+    # setup-package-clones sets the push URL of a remote a clone already has,
+    # for the AUR packages maintained here, but neither its fetch URL nor the
+    # remote the branch follows, so running it again, the remedy for a missing
+    # clone, settles none of these.
+    r.case("and that each is settled by hand, as setup-package-clones changes neither the "
+           "fetch URL of a remote a clone has nor the remote its branch follows",
+           "changes neither the fetch URL of a remote a clone already has nor the remote its "
+           "branch follows" in elsewhere_part
+           and "settle each by hand" in elsewhere_part, message or tail)
+    r.case("with git remote set-url for its URL, git remote rename for its name, and git "
+           "branch --set-upstream-to for the remote its branch follows",
+           all(command in elsewhere_part for command in
+               ("git remote set-url", "git remote rename", "git branch --set-upstream-to")),
+           message or tail)
+    r.case("or, where the clone is the one that is right, with its lines in packages.tsv",
+           "correct its lines in packages.tsv instead" in elsewhere_part, message or tail)
+    r.case("and that its other remotes do not matter",
+           "Other remotes of a clone do not matter" in elsewhere_part, message or tail)
+    r.case("a clone without a line to be given its lines, or taken out of the tree",
+           "given its lines in packages.tsv" in unlisted_part
+           and "taken out of the tree" in unlisted_part, message or tail)
+    # The old clone of a package that moved, where a new clone was made beside
+    # it after all. Taken out alone, it would leave the new clone without an
+    # entry in the review gate's state, and the gate accepts such a clone as
+    # it stands after its first pull, everything upstream committed since the
+    # last review included.
+    state = os.path.relpath(load_gate().default_state_path(repointed), os.path.join(root, "tree"))
+    r.case("unless it is the old clone of a package that moved, whose entry in the review "
+           "gate's state goes to the new directory first",
+           f"rename its entry in <packages>/{state} to the new directory before taking it out"
+           in unlisted_part, message or tail)
+    r.case("before any clone was pulled", git(repointed, "rev-parse", "HEAD").stdout == head)
+    r.case("or anything built", not os.listdir(os.path.join(root, "builds")),
+           os.listdir(os.path.join(root, "builds")))
+
+    # The rule taken out, as the stop advises. The clones still named have no
+    # URL rewritten, and the stop then leaves out the sentence about the rule:
+    # notify() cuts the push at 1500 characters, and a sentence concerning
+    # none of the clones named would take the room of one that does.
+    git(rewritten, "config", "--unset", f"url.{mirror}.insteadOf")
+    pipeline = load_pipeline()
+    pipeline.MANIFEST = manifest
+    try:
+        pipeline.check_clone_remotes(os.path.join(root, "tree"))
+        again = ""
+    except pipeline.RunAborted as stop:
+        again = str(stop)
+    r.case("where no clone's URL is rewritten, the stop says nothing about such a rule",
+           "\n  001-repointed: " in again and "insteadOf" not in again, again)
+
+
+def unfollowed_case(r, root):
+    """One run over a tree with two clones git pull cannot update: one whose
+    HEAD is detached, and one whose branch follows no remote.
+
+    git pull fetches in both all the same, from origin, but then refuses to
+    merge, so neither is updated from anywhere, let alone from elsewhere, and
+    the stop for a clone that pulls from elsewhere would tell them to follow
+    another remote. It passes them over, and clone-preflight, which comes
+    after it, names them, each with why git pull cannot update it. Its advice
+    speaks of a detached HEAD, not of a branch without an upstream."""
+    print("\na run over a tree with clones git pull cannot update:")
+    _, detached = make_clone(root, "001-detached", artefact_time=MARCH)
+    git(detached, "checkout", "--quiet", "--detach")
+    _, untracked = make_clone(root, "002-untracked", artefact_time=MARCH)
+    git(untracked, "branch", "--unset-upstream")
+    manifest = packages_tsv(root, ("001-detached", "002-untracked"))
+
+    code, record, tail = run_pipeline(root, manifest=manifest)
+    message = record.get("message", "")
+
+    r.case("stops at clone-preflight, which names both, each with why git pull cannot update it",
+           code == 1 and message.startswith("package clones that cannot be updated")
+           and "001-detached: HEAD is detached" in message
+           and "002-untracked: the branch master has no upstream" in message,
+           message or tail)
+
+
+def moved_case(r, root):
+    """One run over a tree whose clone of a package that moved to another
+    group is still under its old directory.
+
+    From the side of packages.tsv the package has no clone, and from the side
+    of the tree its old clone has no line: one package, seen both ways. It is
+    named once, under its new directory, where the advice is to rename the old
+    clone along with its entry in the review gate's state. Named for its old
+    clone as well, as one packages.tsv has no line for, it would be given the
+    advice to take that clone out of the tree or to give it lines of its
+    own."""
+    print("\na run over a tree whose clone of a package that moved is under its old directory:")
+    upstream, _ = make_clone(root, "001-moved", artefact_time=MARCH)
+    # Its line moved with it, remote and URL unchanged.
+    manifest = os.path.join(root, "packages.tsv")
+    write(manifest, f"002-moved\torigin\t{upstream}\n")
+
+    code, record, tail = run_pipeline(root, manifest=manifest)
+    message = record.get("message", "")
+    named = [line.strip() for line in message.splitlines() if line.startswith("  ")]
+
+    r.case("stops naming the package under its new directory, and its old clone nowhere",
+           code == 1 and named == ["002-moved"], message or tail)
 
 
 def repository_case(r, root):
@@ -828,6 +1107,12 @@ def main():
         uncloned_case(r, root)
     with tempfile.TemporaryDirectory() as root:
         uncloned_settings_case(r, root)
+    with tempfile.TemporaryDirectory() as root:
+        elsewhere_case(r, root)
+    with tempfile.TemporaryDirectory() as root:
+        unfollowed_case(r, root)
+    with tempfile.TemporaryDirectory() as root:
+        moved_case(r, root)
     with tempfile.TemporaryDirectory() as root:
         pipeline = repository_case(r, root)
         hardened_malloc_case(r, root, pipeline)

@@ -32,6 +32,8 @@ Cloning reaches the AUR, GitHub and the Arch packaging GitLab via the network, a
 
 Run `setup-package-clones` again on every build host each time `packages.tsv` gains a package: until its clone is there, every run stops before the first package and names it. A package that has only moved to another group keeps its clone, renamed rather than cloned again; `README.md` says what goes with it, under "Before the first package is touched".
 
+Whatever changes in `packages.tsv` about the remote an existing clone follows – its name, its URL, or its line taken out in favour of another – is carried into the clone by hand, on every build host, since `setup-package-clones` changes neither the fetch URL of a remote a clone already has nor the remote its branch follows: until the remote the clone's branch follows is, by name and URL, one of the lines `packages.tsv` has for it, every run stops before the first package and names the clone. The same section of `README.md` says how it is settled.
+
 ## The seed, and the one file nobody notices is missing
 
 Copy from a host that already has them:

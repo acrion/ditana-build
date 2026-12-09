@@ -5,6 +5,14 @@
 # setup-package-clones creates: a run stops before the first package for one
 # that has none. See check_package_clones() in bin/build-ditana-packages.
 #
+# Every clone in the tree needs its lines here in turn, and the remote its
+# checked-out branch follows has to be one of them, by name and URL: a run
+# stops for a clone that pulls from anywhere else. setup-package-clones
+# changes neither the fetch URL of a remote a clone already has nor the
+# remote its branch follows, so whatever changes here about the remote a
+# clone follows is carried into the clone by hand, on every build host. See
+# check_clone_remotes() in bin/build-ditana-packages.
+#
 # The three-digit prefix is the build order, not decoration: a package that
 # depends on another Ditana package belongs in a later group than the one that
 # provides it. See sorted_subdirs() in bin/build-ditana-packages.

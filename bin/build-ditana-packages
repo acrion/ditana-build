@@ -918,6 +918,12 @@ def run_reporting_output(command, cwd, what, env=None):
         raise RunAborted(f"{what}:\n" + "".join(lines).strip())
 
 
+# Where the review gate keeps the commit it last accepted for each package
+# directory: beside them, in the package tree (default_state_path() in
+# pkgbuild-review-gate).
+REVIEW_STATE = ".pkgbuild-review-state.json"
+
+
 def check_package_clones(tree="."):
     """Stop the run for a package that packages.tsv lists and the tree has no clone of.
 
@@ -932,11 +938,12 @@ def check_package_clones(tree="."):
     All of them are named, for the reason the preflights name every clone they
     find, together with the three ways to settle it. The clone is created. A
     package that moved to another group, and is listed under its new directory
-    while its clone is still under the old one, has that clone renamed: a new
-    one beside it would be built as well. Its entry in the review gate's state
-    is renamed with it. The gate keeps the commit it last accepted under the
-    name of the directory, and accepts a directory it has no entry for as it
-    stands, so a clone renamed without its entry would have everything
+    while its clone is still under the old one, has that clone renamed: beside
+    a new one, the old one would stop the next run, as a clone packages.tsv
+    has no line for (check_clone_remotes()). Its entry in the review gate's
+    state is renamed with it. The gate keeps the commit it last accepted under
+    the name of the directory, and accepts a directory it has no entry for as
+    it stands, so a clone renamed without its entry would have everything
     upstream committed since the last review pass unread. A package that is
     meant to leave the build leaves packages.tsv as well, and packages.d/ if
     it has a folder there, once ditana-config no longer names it.
@@ -945,10 +952,7 @@ def check_package_clones(tree="."):
     present = {os.path.basename(d) for d in sorted_subdirs(tree)}
     missing = sorted(name for name in package_remotes() if name not in present)
     if missing:
-        # Where the review gate keeps the commit it last accepted for each
-        # package directory: beside them (default_state_path() in
-        # pkgbuild-review-gate).
-        review_state = os.path.join(tree, ".pkgbuild-review-state.json")
+        review_state = os.path.join(tree, REVIEW_STATE)
         raise RunAborted(
             f"Packages that {MANIFEST} lists but {tree} has no clone of:"
             + "".join(f"\n  {name}" for name in missing) + "\n"
@@ -956,7 +960,8 @@ def check_package_clones(tree="."):
             f"there, so without a clone a package is missing from the "
             f"repository. setup-package-clones {tree} creates every clone that "
             f"is missing. If a package moved to another group, rename its old "
-            f"clone instead of creating a new one: the loop would build both. "
+            f"clone instead of creating a new one: the old one would stop the "
+            f"next run, as a clone packages.tsv has no line for. "
             f"Rename its entry in {review_state} as well: the review gate "
             f"accepts a clone it has no entry for as it stands after the next "
             f"pull, so everything upstream committed since the last review "
@@ -964,6 +969,180 @@ def check_package_clones(tree="."):
             f"If a package is meant to leave the build, take it out once "
             f"ditana-config no longer names it: its lines out of packages.tsv, "
             f"and its folder out of packages.d if it has one.")
+
+
+def followed_remote(clone):
+    """The remote git pull fetches from in this clone, as (name, URL), or None.
+
+    That is the remote the checked-out branch follows, branch.<name>.remote,
+    with the URL git fetches it from: the first one the remote has, as
+    url.<base>.insteadOf in git's configuration rewrites it -- the URL git
+    remote -v shows, which is not always the one the remote holds. A branch
+    may also follow a URL directly, or ".", another branch of the clone
+    itself; neither is a remote packages.tsv can list.
+
+    None for a clone whose HEAD is detached, or whose branch follows nothing.
+    git pull fetches there all the same, from origin or from the only remote
+    the clone has, and then refuses to merge: with HEAD detached there is no
+    branch to update, and without an upstream nothing says what to merge.
+    """
+    def answer(*args):
+        result = subprocess.run(["git", "-C", clone, *args], capture_output=True, text=True)
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    head = answer("symbolic-ref", "--quiet", "HEAD")
+    if not head.startswith("refs/heads/"):
+        return None
+    name = answer("config", "--get", f"branch.{head[len('refs/heads/'):]}.remote")
+    if not name:
+        return None
+    return name, answer("ls-remote", "--get-url", name)
+
+
+def held_url(clone, remote):
+    """The URL the remote holds in this clone, before url.<base>.insteadOf rewrites it.
+
+    The first of its URLs, or the name itself for a branch that follows a URL
+    directly. Where it differs from the URL followed_remote() gives, a rule
+    in git's configuration rewrites it, and git remote set-url changes the
+    URL the remote holds, not what the rule makes of it.
+    """
+    result = subprocess.run(["git", "-C", clone, "config", "--get-all", f"remote.{remote}.url"],
+                            capture_output=True, text=True)
+    held = result.stdout.splitlines() if result.returncode == 0 else []
+    return held[0] if held else remote
+
+
+def without_credentials(text):
+    """text with the credentials each URL in it carries replaced by <credentials>.
+
+    A user name and a password, or a token, stand between a URL's scheme and
+    its host. The stop that names the URLs of a clone goes to the push
+    service as it stands, and RunRecord.SCRUB, which reaches only the run
+    record, passes a URL through. packages.tsv carries no credentials, so a
+    clone whose URL does is always one that stop names. Everything up to the
+    last @ before the host's end goes, since a password may hold an @ of its
+    own:
+
+    >>> without_credentials("https://ci-bot:ghp_0123@github.com/acrion/x.git (rewritten "
+    ...                     "from https://ghp_0123@github.com/acrion/x.git)")
+    'https://<credentials>@github.com/acrion/x.git (rewritten from https://<credentials>@github.com/acrion/x.git)'
+    >>> without_credentials("https://ci-bot:p@ss@aur.archlinux.org/x.git")
+    'https://<credentials>@aur.archlinux.org/x.git'
+
+    The user in git's scp-like syntax names an account and holds no password,
+    and an @ after the host is part of the path:
+
+    >>> without_credentials("git@github.com:acrion/x.git")
+    'git@github.com:acrion/x.git'
+    >>> without_credentials("https://example.org/~me/x@1.git")
+    'https://example.org/~me/x@1.git'
+    """
+    return re.sub(r"\b([A-Za-z][A-Za-z0-9+.-]*://)[^/\s]*@", r"\1<credentials>@", text)
+
+
+def check_clone_remotes(tree="."):
+    """Stop the run for a clone that does not pull from where packages.tsv says.
+
+    The loop pulls each clone from the remote its checked-out branch follows,
+    and builds and stages every package directory it finds in the tree,
+    without asking packages.tsv about either. setup-package-clones adds what
+    is missing, a clone or a remote of one, but changes neither the fetch URL
+    of a remote a clone already has nor the remote its branch follows, so a
+    clone made after an older packages.tsv goes on pulling from wherever it
+    always did, and is built from there without a word. Whether a package
+    may run its pre-build hook is decided by its lines in packages.tsv, too,
+    not by what its clone pulls. This looks from the side of the tree, once
+    and before the loop, as check_package_clones() looks from the side of
+    packages.tsv.
+
+    The remote the branch follows has to be, by name and URL, one of the
+    lines packages.tsv has for the clone. Its other remotes do not matter,
+    since the pipeline never fetches them. The URL is the one git fetches
+    from (followed_remote()), so a clone whose URL git's configuration
+    rewrites to another place pulls from elsewhere as well. Its line then
+    gives the URL the remote holds beside it (held_url()), and the advice is
+    to take the rule out, since git remote set-url changes no more than that
+    URL. Credentials a URL carries are left out (without_credentials()). A
+    clone that packages.tsv has no line for at all stops the run too: the
+    loop would build it all the same.
+
+    A clone whose HEAD is detached, or whose branch follows no remote, is
+    passed over. git pull fetches there all the same, but then refuses to
+    merge, so nothing is built from what it fetches, and clone-preflight,
+    which comes before the loop, names the clone, and why git pull cannot
+    update it.
+
+    It runs after check_package_clones(). A package that moved to another
+    group is then named once, under its new directory and with the advice to
+    rename its old clone, rather than a second time, for that old clone, as
+    one that packages.tsv has no line for.
+
+    All of them are named, for the reason the preflights name every clone
+    they find, together with what settles each by hand.
+    """
+    def shown(remote):
+        name, url = remote
+        return name if url == name else f"{name} {url}"
+
+    tree = os.path.abspath(tree)
+    listed = package_lines()
+    elsewhere, unlisted = [], []
+    rewritten = False
+    for clone in sorted_subdirs(tree):
+        name = os.path.basename(clone)
+        if name not in listed:
+            unlisted.append(name)
+            continue
+        followed = followed_remote(clone)
+        if followed is not None and followed not in listed[name]:
+            held = held_url(clone, followed[0])
+            source = ""
+            if held != followed[1]:
+                rewritten = True
+                source = f" (rewritten from {held})"
+            elsewhere.append(f"\n  {name}: follows {shown(followed)}{source}, packages.tsv lists "
+                             + ", ".join(shown(line) for line in listed[name]))
+
+    found = []
+    if elsewhere:
+        found.append(
+            f"Clones in {tree} that pull from a remote {MANIFEST} does not list "
+            f"for them:" + "".join(elsewhere) + "\n"
+            f"git pull fetches from the remote the checked-out branch follows, "
+            f"and unless that is, by name and URL, one of the lines packages.tsv "
+            f"has for the clone, the loop goes on building the package from "
+            f"wherever it pulls from now. setup-package-clones adds what is "
+            f"missing, but changes neither the fetch URL of a remote a clone "
+            f"already has nor the remote its branch follows, so settle each by "
+            f"hand until its branch follows one of its lines: git remote set-url "
+            f"corrects the URL of a remote, git remote rename its name, and git "
+            f"branch --set-upstream-to has the branch follow another remote. "
+            + (f"Where a line gives a URL as rewritten from another, a "
+               f"url.<base>.insteadOf rule in git's configuration rewrites the "
+               f"URL the remote holds, and it is the rule that has to go: git "
+               f"remote set-url changes the URL the remote holds, not what the "
+               f"rule makes of it. " if rewritten else "")
+            + f"If it is the clone that is right, correct its lines in "
+            f"packages.tsv instead. Other remotes of a clone do not matter: the "
+            f"pipeline never fetches them.")
+    if unlisted:
+        review_state = os.path.join(tree, REVIEW_STATE)
+        found.append(
+            f"Clones in {tree} that {MANIFEST} has no line for:"
+            + "".join(f"\n  {name}" for name in unlisted) + "\n"
+            f"The loop builds and stages every package directory it finds in "
+            f"the tree, whether packages.tsv lists it or not. A clone that "
+            f"belongs in the build is given its lines in packages.tsv, and any "
+            f"other is taken out of the tree. If it is the old clone of a "
+            f"package that moved to another group, and a new clone of it is "
+            f"there already, rename its entry in {review_state} to the new "
+            f"directory before taking it out: the review gate accepts a clone "
+            f"it has no entry for as it stands after the next pull, so "
+            f"everything upstream committed since the last review would pass "
+            f"unread.")
+    if found:
+        raise RunAborted(without_credentials("\n\n".join(found)))
 
 
 # Settings a package needs for its own build, beside packages.tsv: a directory
@@ -1416,6 +1595,35 @@ MANIFEST = os.path.normpath(os.path.join(HERE, "..", "packages.tsv"))
 OWN_REMOTE_PREFIX = "git@github.com:acrion/"
 
 
+def package_lines():
+    """The lines packages.tsv has for each package directory, as (remote name, fetch URL).
+
+    >>> package_lines.parse([
+    ...     "# directory<TAB>remote-name<TAB>fetch-url",
+    ...     "001-hunspell-rm\\taur\\thttps://aur.archlinux.org/hunspell-rm.git",
+    ...     "",
+    ...     "001-wdisplays-persistent\\torigin\\thttps://aur.archlinux.org/wdisplays-persistent.git",
+    ...     "001-wdisplays-persistent\\tupstream\\thttps://aur.archlinux.org/wdisplays.git",
+    ... ])
+    {'001-hunspell-rm': [('aur', 'https://aur.archlinux.org/hunspell-rm.git')], '001-wdisplays-persistent': [('origin', 'https://aur.archlinux.org/wdisplays-persistent.git'), ('upstream', 'https://aur.archlinux.org/wdisplays.git')]}
+    """
+    with open(MANIFEST) as fh:
+        return package_lines.parse(fh.read().splitlines())
+
+
+def _parse_package_lines(lines):
+    found = {}
+    for line in lines:
+        if not line.strip() or line.startswith("#"):
+            continue
+        directory, remote, url = line.split("\t")
+        found.setdefault(directory, []).append((remote, url.strip()))
+    return found
+
+
+package_lines.parse = _parse_package_lines
+
+
 def package_remotes():
     """The fetch URLs packages.tsv lists for each package directory.
 
@@ -1433,13 +1641,8 @@ def package_remotes():
 
 
 def _parse_package_remotes(lines):
-    remotes = {}
-    for line in lines:
-        if not line.strip() or line.startswith("#"):
-            continue
-        directory, _remote, url = line.split("\t")
-        remotes.setdefault(directory, []).append(url.strip())
-    return remotes
+    return {directory: [url for _remote, url in found]
+            for directory, found in _parse_package_lines(lines).items()}
 
 
 package_remotes.parse = _parse_package_remotes
@@ -1832,8 +2035,12 @@ def main():
     try:
         # In this order: check_package_settings() takes a folder that matches
         # no clone for one left over, which holds only once every package
-        # packages.tsv lists is known to have its clone.
+        # packages.tsv lists is known to have its clone. And a package that
+        # moved to another group is named once, by check_package_clones()
+        # under its new directory, and not again by check_clone_remotes() for
+        # its old clone, which packages.tsv no longer lists.
         check_package_clones()
+        check_clone_remotes()
         check_package_settings()
         srcdest_preflight()
         clone_preflight()
