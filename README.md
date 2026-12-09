@@ -52,6 +52,7 @@ half days. That is the price of the guarantee, not a defect.
 | `bin/setup-package-clones-test` | Controls for that: each AUR package maintained here is assigned a push URL, and each directory listed in the manifest carries a build-order prefix |
 | `bin/set-clone-mtimes` | Gives a fresh clone file times that reflect the age of its content |
 | `bin/setup-buildroot` | Prepares a host for chroot builds: chroot, its pacman.conf, the sudo rules, and the directory via which a package’s own settings are accessed during its build |
+| `bin/setup-buildroot-test` | Controls on how it rewrites `/etc/ditana/package-build.conf`: the servers and the build host are restored as bash read them from the old file, whether on a single line or spread across several, and a file that bash cannot read halts the process |
 | `bin/export-signing-subkey` | Exports a signing subkey without its passphrase, for an unattended host |
 | `bin/ditana-package-build` | Entry point of the unattended build; drops from root to the build user |
 | `bin/ditana-test-install` | Installs the testing repository into a QEMU guest and records the verdict on the run |

@@ -84,23 +84,45 @@ visudo -cqf "$SHARE/sudoers.d/50-ditana-build" ||
 install -m 440 -T "$SHARE/sudoers.d/50-ditana-build" "$SUDOERS"
 
 echo "--- Writing $BUILD_CONF"
-# DITANA_SERVERS is kept if the file already names it: it is the one setting
-# here that cannot be derived from this host, and rewriting it on a re-run
-# would silently unpublish the installation.
-existing_servers=""
+# --- BEGIN build-conf --------------------------------------------------------
+# Lifted by bin/setup-buildroot-test, which cuts between BEGIN and END.
+#
+# DITANA_SERVERS and BUILD_HOST are carried over from the file this one
+# replaces: they are the two settings here that cannot be derived from this
+# host, and dropping the servers during a re-run would silently unpublish the
+# installation. They are obtained exactly as bash reads them, by sourcing the
+# old file, ensuring a list formatted with one server per line is received in
+# full; a non-empty value from the environment replaces the one from the file.
+# If a file that bash cannot read is encountered, the process halts and the
+# file remains unchanged, since the servers it names are recorded nowhere else.
+old_servers="" old_build_host=""
 if [[ -r $BUILD_CONF ]]; then
-    existing_servers=$(sed -n 's/^DITANA_SERVERS=//p' "$BUILD_CONF" | tail -1)
+    {
+        IFS= read -r -d '' old_servers && IFS= read -r -d '' old_build_host
+    } < <(
+        # shellcheck source=/dev/null
+        source "$BUILD_CONF" >&2
+        printf '%s\0' "${DITANA_SERVERS-}" "${BUILD_HOST-}"
+    ) || die "bash cannot read $BUILD_CONF, and the servers it names are recorded nowhere else. Repair it by hand and run this again."
 fi
-if [[ -n ${DITANA_SERVERS:-} ]]; then
-    existing_servers="\"$DITANA_SERVERS\""
-fi
-existing_build_host=""
-if [[ -r $BUILD_CONF ]]; then
-    existing_build_host=$(sed -n 's/^BUILD_HOST=//p' "$BUILD_CONF" | tail -1)
-fi
-if [[ -n ${BUILD_HOST:-} ]]; then
-    existing_build_host="\"$BUILD_HOST\""
-fi
+servers=${DITANA_SERVERS:-$old_servers}
+build_host=${BUILD_HOST:-$old_build_host}
+
+# Each value goes back enclosed in double quotes, preserving its line breaks.
+# Within them, bash needs a backslash before \, $, ` and ", and
+# parse_build_conf in build-ditana-packages, the pipeline's dedicated reader
+# of this file, retains that backslash as part of the value, treating a line
+# ending with an escaped quote as the end of the value. No server address
+# contains any of the four, so a value containing one halts the script before
+# the file is touched.
+refuse_special_characters() {
+    [[ $2 != *[\\\$\`\"]* ]] ||
+        die "$1 holds \\, \$, \` or \", which no server address contains:
+$2
+Correct it in $BUILD_CONF or in the environment and run this again."
+}
+refuse_special_characters DITANA_SERVERS "$servers"
+refuse_special_characters BUILD_HOST "$build_host"
 
 cat >"$BUILD_CONF" <<EOF
 # Read by ditana-package-build, which the systemd service runs as root, and by
@@ -110,19 +132,20 @@ cat >"$BUILD_CONF" <<EOF
 BUILD_USER=$build_user
 PACKAGES_DIR=$packages_dir
 
-# Where the repository is published: a space-separated list of
-# user@host:/document-root, reached over SSH with this host's key. Each
-# document root holds ditana-testing/, versions/, and ditana as a symlink into
-# versions/. Nothing is published while this is empty, and the pipeline says so
-# by name rather than doing nothing quietly.
-DITANA_SERVERS=${existing_servers:-\"\"}
+# Where the repository is published: a list of user@host:/document-root,
+# separated by spaces or one per line, reached over SSH with this host's key.
+# Each document root holds ditana-testing/, versions/, and ditana as a symlink
+# into versions/. Nothing is published while this is empty, and the pipeline
+# says so by name rather than doing nothing quietly.
+DITANA_SERVERS="$servers"
 
 # Only for the arrangement in which this host holds the key and a different one
 # builds: publish-ditana-build fetches that host's artefacts over SSH. Empty on
 # a host that builds for itself.
-BUILD_HOST=${existing_build_host:-\"\"}
+BUILD_HOST="$build_host"
 EOF
 chmod 644 "$BUILD_CONF"
+# --- END build-conf ----------------------------------------------------------
 
 # The pipeline empties and refills this directory on every run. It only has to
 # exist, with a readable database, before the very first build: pacman refuses

@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# What setup-buildroot retains when it rewrites /etc/ditana/package-build.conf.
+#
+# Two settings in that file cannot be derived from the host: the servers to
+# which the repository is published, and the host from which a key holder
+# retrieves data. The script previously obtained each of them from the line
+# beginning with its name. The build VM keeps its servers one per line, so the
+# run on 28 November 2026 kept the first server, dropped the second together
+# with the closing quote, and the next nightly run stopped while reading the
+# file. A value must return as bash read it from the old file, whether on a
+# single line or spread across several.
+#
+# The script needs root privileges, a build user within the wheel group, and
+# chroot utilities, hence it cannot execute as a whole here. The segment
+# responsible for rewriting the file is extracted between the two markers it
+# bears for that intent, much like ditana-package-build-test does with its
+# wrapper, and then executed against a file located in a temporary directory:
+# what is tested is what ultimately runs. The markers are verified, since a
+# slice that gradually diminishes without notice is worse than no test
+# whatsoever.
+set -uo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SCRIPT=$HERE/setup-buildroot
+[[ -f $SCRIPT ]] || { echo "FAIL: $SCRIPT is missing"; exit 1; }
+
+slice=$(sed -n '/^# --- BEGIN build-conf/,/^# --- END build-conf/p' "$SCRIPT")
+[[ -n $slice ]] ||
+    { echo "FAIL: the build-conf markers are gone from $SCRIPT"; exit 1; }
+grep -q 'END build-conf' <<<"$slice" ||
+    { echo "FAIL: only half of the build-conf slice could be lifted out"; exit 1; }
+
+WORK=$(mktemp -d) || { echo "FAIL: no temporary directory"; exit 1; }
+trap 'rm -rf "$WORK"' EXIT
+CONF=$WORK/package-build.conf
+
+pass=0; fail=0
+ok() { printf '  ok   %s\n' "$1"; pass=$((pass+1)); }
+no() { printf '  FAIL %s\n' "$1"; fail=$((fail+1)); }
+is() { if [[ $2 == "$3" ]]; then ok "$1"; else no "$1 (want [$3], got [$2])"; fi }
+
+#| Run the lifted slice over $CONF, under the options setup-buildroot operates
+#| with. Of the two settings, the environment holds only what the VAR=value
+#| arguments provide. Assigns $status and leaves what was printed in $WORK/out.
+rewrite() {
+    env -u DITANA_SERVERS -u BUILD_HOST "$@" bash -c "set -euo pipefail
+BUILD_CONF=\$1 build_user=builder packages_dir=/srv/packages
+die() { printf '%s\n' \"\$*\" >&2; exit 1; }
+$slice" -- "$CONF" >"$WORK/out" 2>&1
+    status=$?
+}
+
+#| One setting as bash reads it from $CONF when sourcing it in the way
+#| ditana-package-build does, in the form printf %q gives, so that a line break
+#| and an empty value can be distinguished from any other input.
+value() {
+    # shellcheck disable=SC2016
+    env -u DITANA_SERVERS -u BUILD_HOST bash -c '
+        set -euo pipefail
+        source "$1"
+        if [[ -v $2 ]]; then printf "%q" "${!2}"; else printf "<unset>"; fi
+    ' -- "$CONF" "$1" 2>/dev/null || printf '<unreadable>'
+}
+
+#| One configuration setting as the pipeline reads it from $CONF, via
+#| parse_build_conf in build-ditana-packages, which is not a shell, in the
+#| format the value() function gives. The full stop printed after the value
+#| keeps a final line break from being lost to the command substitution.
+parsed() {
+    local raw
+    raw=$(python - "$HERE/build-ditana-packages" "$CONF" "$1" 2>/dev/null <<'PY'
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("pipeline", sys.argv[1])
+spec = importlib.util.spec_from_loader(loader.name, loader)
+pipeline = importlib.util.module_from_spec(spec)
+loader.exec_module(pipeline)
+with open(sys.argv[2]) as fh:
+    value = pipeline.parse_build_conf(fh, sys.argv[3])
+if value is None:
+    sys.exit(3)
+print(value, end=".")
+PY
+    )
+    case $? in
+        0) printf '%q' "${raw%.}" ;;
+        3) printf '<unset>' ;;
+        *) printf '<unreadable>' ;;
+    esac
+}
+
+#| Whether the pipeline reads both settings from $CONF as bash does. It is the
+#| other reader of the file and not a shell, so setup-buildroot must not write
+#| anything that could cause disagreement between the two.
+agrees() {
+    is "and the pipeline reads the same values from it" \
+       "$(parsed DITANA_SERVERS) $(parsed BUILD_HOST)" \
+       "$(value DITANA_SERVERS) $(value BUILD_HOST)"
+}
+
+#| A value the run must reject, $2, established in $CONF: the run halts,
+#| names the value, and leaves $CONF unchanged. $1 labels the checks.
+refused() {
+    cp "$CONF" "$WORK/before"
+    rewrite
+    if (( status != 0 )); then ok "$1: it stops"; else no "$1: it stops (it exited 0)"; fi
+    if grep -qF -- "$2" "$WORK/out"; then ok "$1: naming the value"
+    else no "$1: naming the value"; fi
+    if cmp -s "$CONF" "$WORK/before"; then ok "$1: and leaves the file as it was"
+    else no "$1: and leaves the file as it was"; fi
+}
+
+#| A file that the run cannot carry over, set up in $CONF: the run halts,
+#| reports in its own message which file to repair by hand, and preserves
+#| $CONF unchanged. Bash names the file in its own error message too, so the
+#| message looked for is the line specifying the required action.
+stops_at_file() {
+    local own
+    cp "$CONF" "$WORK/before"
+    rewrite
+    if (( status != 0 )); then ok "it stops"; else no "it stops (it exited 0)"; fi
+    own=$(grep -F 'Repair it by hand' "$WORK/out")
+    if [[ $own == *"$CONF"* ]]; then ok "saying in its own message which file to repair by hand"
+    else no "saying in its own message which file to repair by hand"; fi
+    if cmp -s "$CONF" "$WORK/before"; then ok "and leaves it as it was"
+    else no "and leaves it as it was"; fi
+}
+
+q() { printf '%q' "$1"; }
+
+echo "a list of servers on one line, and a host to fetch from:"
+# The form docs/build-host.md shows, on a host that holds the key and fetches
+# what another host built.
+cat >"$CONF" <<'EOF'
+DITANA_SERVERS="root@one.invalid:/srv/one root@two.invalid:/srv/two"
+BUILD_HOST="builder@build.invalid"
+EOF
+rewrite
+is "it succeeds" "$status" 0
+is "the servers come back" "$(value DITANA_SERVERS)" \
+   "$(q 'root@one.invalid:/srv/one root@two.invalid:/srv/two')"
+is "and so does the build host" "$(value BUILD_HOST)" "$(q builder@build.invalid)"
+agrees
+
+echo
+echo "a list of servers written one per line, as the build VM keeps it:"
+# The servers stand as they were on the build VM before the run on 28 November.
+# BUILD_HOST is empty, as on a host that builds for itself.
+cat >"$CONF" <<'EOF'
+BUILD_USER=builder
+PACKAGES_DIR=/srv/packages
+DITANA_SERVERS="root@one.invalid:/srv/one
+root@two.invalid:/srv/two"
+BUILD_HOST=""
+EOF
+rewrite
+is "it succeeds" "$status" 0
+# What went wrong that night: the file it wrote was one that bash could not
+# read.
+# shellcheck disable=SC2016
+env -u DITANA_SERVERS -u BUILD_HOST bash -c 'set -euo pipefail; source "$1"' -- "$CONF" 2>/dev/null
+is "the new file reads as bash, the way the nightly run reads it" "$?" 0
+is "both servers come back, one per line" "$(value DITANA_SERVERS)" \
+   "$(q $'root@one.invalid:/srv/one\nroot@two.invalid:/srv/two')"
+is "and the empty build host stays empty" "$(value BUILD_HOST)" "''"
+agrees
+
+echo
+echo "a list whose quotes stand on lines of their own:"
+# An alternative method for expressing one server per line. The value
+# consequently starts and ends with a line break, and a command substitution
+# drops the trailing one, so this is the shape that tells a value carried over
+# exactly from one carried over nearly.
+cat >"$CONF" <<'EOF'
+DITANA_SERVERS="
+root@one.invalid:/srv/one
+root@two.invalid:/srv/two
+"
+EOF
+rewrite
+is "it succeeds" "$status" 0
+is "the list comes back with the line breaks at both ends" "$(value DITANA_SERVERS)" \
+   "$(q $'\nroot@one.invalid:/srv/one\nroot@two.invalid:/srv/two\n')"
+is "and the build host the file does not name is empty" "$(value BUILD_HOST)" "''"
+agrees
+
+echo
+echo "a value holding a character that double quotes treat specially:"
+# Inside the double quotes a value goes back in, bash needs a backslash before
+# each of these, and parse_build_conf in build-ditana-packages, the pipeline's
+# own reader of the file, would keep it as part of the value. No server
+# address contains any of them, so the value is refused by name and the file
+# preserved unchanged. One character at a time, as a check that overlooked one
+# would still refuse a value holding all four; the single quotes in the old
+# file keep each of them literal.
+# shellcheck disable=SC1003,SC2016
+for c in '\' '$' '`' '"'; do
+    printf "DITANA_SERVERS='root@one.invalid:/srv/one%s'\n" "$c" >"$CONF"
+    refused "$c in the servers" "root@one.invalid:/srv/one$c"
+done
+# The build host goes back by the same method, so it is verified in the same
+# manner.
+cat >"$CONF" <<'EOF'
+DITANA_SERVERS="root@one.invalid:/srv/one"
+BUILD_HOST='builder@build.invalid$'
+EOF
+# shellcheck disable=SC2016
+refused "\$ in the build host" 'builder@build.invalid$'
+
+echo
+echo "values given in the environment:"
+# They replace the ones present in the file, and a list given there across
+# lines returns with the same precision as one taken from the file.
+cat >"$CONF" <<'EOF'
+DITANA_SERVERS="root@one.invalid:/srv/one"
+BUILD_HOST="builder@build.invalid"
+EOF
+rewrite DITANA_SERVERS=$'root@three.invalid:/srv/three\nroot@four.invalid:/srv/four' \
+        BUILD_HOST=other@build.invalid
+is "it succeeds" "$status" 0
+is "the servers are the ones from the environment" "$(value DITANA_SERVERS)" \
+   "$(q $'root@three.invalid:/srv/three\nroot@four.invalid:/srv/four')"
+is "and so is the build host" "$(value BUILD_HOST)" "$(q other@build.invalid)"
+agrees
+
+echo
+echo "a host without the file:"
+# A fresh host. There is nothing to transfer, and that is not an error.
+rm -f "$CONF"
+rewrite
+is "it succeeds" "$status" 0
+is "with no servers" "$(value DITANA_SERVERS)" "''"
+is "and no build host" "$(value BUILD_HOST)" "''"
+agrees
+
+echo
+echo "a file bash cannot read:"
+# What reading line by line left on the build VM: the first server, with the
+# quote preceding it and none following. The servers it named are recorded
+# nowhere else, so the file must be fixed manually rather than substituted with
+# one that publishes to fewer of them, or to none.
+cat >"$CONF" <<'EOF'
+DITANA_SERVERS="root@one.invalid:/srv/one
+
+BUILD_HOST=""
+EOF
+stops_at_file
+
+echo
+echo "a file in which a command fails:"
+# The list devoid of quotation marks. Bash takes the second server as a
+# command it cannot find, and the assignment preceding it affects only that
+# command. The nightly run sources the file under set -e and stops at that
+# line, and this must do the same. A status check following source, such as
+# || exit, switches set -e off for the whole of the sourced file; bash then
+# proceeds to the next line, source completes successfully, and the file is
+# rewritten without its servers.
+cat >"$CONF" <<'EOF'
+DITANA_SERVERS=root@one.invalid:/srv/one root@two.invalid:/srv/two
+BUILD_HOST=""
+EOF
+stops_at_file
+
+echo
+echo "--- $pass passed, $fail failed"
+[[ $fail -eq 0 ]]
