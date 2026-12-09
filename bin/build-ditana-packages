@@ -918,6 +918,54 @@ def run_reporting_output(command, cwd, what, env=None):
         raise RunAborted(f"{what}:\n" + "".join(lines).strip())
 
 
+def check_package_clones(tree="."):
+    """Stop the run for a package that packages.tsv lists and the tree has no clone of.
+
+    The loop builds and stages the package directories it finds in the tree,
+    and does not ask packages.tsv. A package without a clone there -- one that
+    packages.tsv gained after setup-package-clones last ran on this host, or
+    one whose clone was taken out of the tree -- would therefore be missing
+    from the repository, and nothing in the run would say so. This looks from
+    the side of packages.tsv, once and before the loop, because the loop never
+    reaches a package directory that is not there.
+
+    All of them are named, for the reason the preflights name every clone they
+    find, together with the three ways to settle it. The clone is created. A
+    package that moved to another group, and is listed under its new directory
+    while its clone is still under the old one, has that clone renamed: a new
+    one beside it would be built as well. Its entry in the review gate's state
+    is renamed with it. The gate keeps the commit it last accepted under the
+    name of the directory, and accepts a directory it has no entry for as it
+    stands, so a clone renamed without its entry would have everything
+    upstream committed since the last review pass unread. A package that is
+    meant to leave the build leaves packages.tsv as well, and packages.d/ if
+    it has a folder there, once ditana-config no longer names it.
+    """
+    tree = os.path.abspath(tree)
+    present = {os.path.basename(d) for d in sorted_subdirs(tree)}
+    missing = sorted(name for name in package_remotes() if name not in present)
+    if missing:
+        # Where the review gate keeps the commit it last accepted for each
+        # package directory: beside them (default_state_path() in
+        # pkgbuild-review-gate).
+        review_state = os.path.join(tree, ".pkgbuild-review-state.json")
+        raise RunAborted(
+            f"Packages that {MANIFEST} lists but {tree} has no clone of:"
+            + "".join(f"\n  {name}" for name in missing) + "\n"
+            f"The loop builds and stages only the package directories it finds "
+            f"there, so without a clone a package is missing from the "
+            f"repository. setup-package-clones {tree} creates every clone that "
+            f"is missing. If a package moved to another group, rename its old "
+            f"clone instead of creating a new one: the loop would build both. "
+            f"Rename its entry in {review_state} as well: the review gate "
+            f"accepts a clone it has no entry for as it stands after the next "
+            f"pull, so everything upstream committed since the last review "
+            f"would pass unread. "
+            f"If a package is meant to leave the build, take it out once "
+            f"ditana-config no longer names it: its lines out of packages.tsv, "
+            f"and its folder out of packages.d if it has one.")
+
+
 # Settings a package needs for its own build, beside packages.tsv: a directory
 # for each package, named according to the directory names specified in
 # packages.tsv.
@@ -939,11 +987,12 @@ def check_package_settings(tree="."):
     the other side, once and before the loop, because the loop never reaches a
     package directory that is not there.
 
-    The folder of a package that packages.tsv lists but this tree has no
-    clone of yet is named apart from those. What it lacks is the clone, which
-    setup-package-clones creates, and renaming or removing the folder, as a
-    left-over one is settled, would lose a setting the package is meant to
-    get.
+    It runs after check_package_clones(), which stops the run for a package
+    that packages.tsv lists and the tree has no clone of. So a folder that no
+    package directory here matches belongs to no package packages.tsv lists,
+    and the folder of a package whose clone is missing is never taken for a
+    left-over one: renaming or removing it, as a left-over one is settled,
+    would lose a setting the package is meant to get.
 
     A build reads one file of its folder, makepkg.conf, so a folder without
     it, or with anything beside it, stops the run as well: a makepkg.cnf
@@ -965,11 +1014,9 @@ def check_package_settings(tree="."):
     folders = [name for name in entries
                if os.path.isdir(os.path.join(PACKAGE_SETTINGS, name))]
     packages = {os.path.basename(d) for d in sorted_subdirs(tree)}
-    unmatched = [name for name in folders if name not in packages]
-    listed = package_remotes() if unmatched else {}
     found = []
 
-    left_over = [name for name in unmatched if name not in listed]
+    left_over = [name for name in folders if name not in packages]
     if left_over:
         found.append(
             f"Folders in {PACKAGE_SETTINGS} that no package directory in {tree} "
@@ -978,15 +1025,6 @@ def check_package_settings(tree="."):
             f"these apply to nothing. A folder is renamed along with a package "
             f"that moves to another group, and removed with one that leaves the "
             f"build.")
-
-    uncloned = [name for name in unmatched if name in listed]
-    if uncloned:
-        found.append(
-            f"Folders in {PACKAGE_SETTINGS} for packages that packages.tsv lists "
-            f"but {tree} has no clone of yet:"
-            + "".join(f"\n  {name}" for name in uncloned) + "\n"
-            f"Their settings apply once the clone is there. "
-            f"setup-package-clones {tree} creates every clone that is missing.")
 
     misfilled = []
     for name in folders:
@@ -1470,8 +1508,9 @@ def reject_foreign_pre_build_hook(pkg_name, pkg_dir):
             f"To settle it, read the hook, and then either move the package into "
             f"a fork under {OWN_REMOTE_PREFIX}, with every remote of the clone and "
             f"every line packages.tsv has for it pointing there, or take it out of "
-            f"the build -- its clone out of the tree, its lines out of packages.tsv "
-            f"-- once ditana-config no longer names it.")
+            f"the build -- its clone out of the tree, its lines out of packages.tsv, "
+            f"and its folder out of packages.d if it has one -- once ditana-config "
+            f"no longer names it.")
     else:
         listed = "packages.tsv does not list it"
         settle = "To settle it, add its line to packages.tsv, or remove the clone."
@@ -1791,6 +1830,10 @@ def main():
                 print(f"(could not upload build history: {e})")
 
     try:
+        # In this order: check_package_settings() takes a folder that matches
+        # no clone for one left over, which holds only once every package
+        # packages.tsv lists is known to have its clone.
+        check_package_clones()
         check_package_settings()
         srcdest_preflight()
         clone_preflight()

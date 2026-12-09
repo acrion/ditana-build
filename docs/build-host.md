@@ -30,6 +30,8 @@ The first creates one git clone for each entry in `packages.tsv`, with the remot
 
 Cloning reaches the AUR, GitHub and the Arch packaging GitLab via the network, and the GitHub clones need an SSH key that GitHub accepts.
 
+Run `setup-package-clones` again on every build host each time `packages.tsv` gains a package: until its clone is there, every run stops before the first package and names it. A package that has only moved to another group keeps its clone, renamed rather than cloned again; `README.md` says what goes with it, under "Before the first package is touched".
+
 ## The seed, and the one file nobody notices is missing
 
 Copy from a host that already has them:

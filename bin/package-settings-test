@@ -8,6 +8,11 @@ the chroot, after the chroot's own makepkg.conf. That is how
 001-hardened_malloc is built without -march=native, which had put the build
 host's AVX2 and BMI2 instructions into the library.
 
+A package that packages.tsv lists and the tree has no clone of stops the run
+before packages.d is looked at, so that a folder it may already have there is
+never taken for one left over from a package that moved or left the build.
+That stop is controlled here as well.
+
 The chroot build needs root and does not happen here. sudo is replaced by a
 stub on PATH that keeps what makechrootpkg was told and what the file bound
 into its container held, and that leaves a package behind as makechrootpkg
@@ -130,6 +135,15 @@ def load_pipeline(path=None):
     return module
 
 
+def load_gate():
+    loader = importlib.machinery.SourceFileLoader(
+        "pkgbuild_review_gate", os.path.join(HERE, "pkgbuild-review-gate"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
 def write(path, text, mode=0o644):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as fh:
@@ -236,6 +250,14 @@ def settings(root, name, text, written=None):
     write(path, text)
     if written is not None:
         os.utime(path, (written, written))
+    return path
+
+
+def packages_tsv(root, names):
+    """root/packages.tsv, listing each of names as a package from the AUR."""
+    path = os.path.join(root, "packages.tsv")
+    write(path, "".join(f"{name}\torigin\thttps://aur.archlinux.org/{name[4:]}.git\n"
+                        for name in names))
     return path
 
 
@@ -426,8 +448,12 @@ def run_case(r, root):
     settings(root, "004-in-subdir", in_subdir, written=MARCH)
     bound = os.path.join(root, "buildroot-package", "makepkg.conf")
     write(bound, 'MAKEFLAGS+=" LEFT=over"\n')
+    # Listing these four and no other, as a host's packages.tsv lists the
+    # clones of its tree. The one this repository ships lists packages this
+    # tree has no clone of, and the run would stop before the first package.
+    manifest = packages_tsv(root, ("001-plain", "002-tuned", "003-settled", "004-in-subdir"))
 
-    code, record, tail = run_pipeline(root)
+    code, record, tail = run_pipeline(root, manifest=manifest)
     status = {p["name"]: p["status"] for p in record.get("packages", [])}
     builds = os.path.join(root, "builds")
 
@@ -467,14 +493,22 @@ def run_case(r, root):
     r.case("and every clone is as upstream left it", not any(changed.values()), changed)
 
 
+# What the stop at a folder in packages.d that no package directory matches
+# advises, in its own words. stray_case finds it beside every such folder, so
+# that uncloned_settings_case, which makes sure the folder of a package that
+# lacks only its clone is not given it, cannot go on passing once the advice
+# is worded differently.
+LEFT_OVER_ADVICE = ("A folder is renamed along with a package that moves to another "
+                    "group, and removed with one that leaves the build.")
+
+
 def stray_case(r, root):
     """One run whose packages.d has entries that no build of the tree reads:
-    folders that no package directory of the tree matches, the folder of a
-    package that packages.tsv lists but the tree has no clone of yet,
-    folders of packages the tree has that hold something other than a
-    makepkg.conf alone, and files named like a package directory. Looked up
-    from the package's side alone, each of them would have been passed over
-    without a word."""
+    folders that no package directory of the tree matches, folders of
+    packages the tree has that hold something other than a makepkg.conf
+    alone, and files named like a package directory. Looked up from the
+    package's side alone, each of them would have been passed over without a
+    word."""
     print("\na run whose packages.d holds settings no build of the tree reads:")
     kept_upstream, kept = make_clone(root, "001-kept", artefact_time=MARCH)
     make_clone(root, "002-moved", artefact_time=MARCH)
@@ -489,8 +523,6 @@ def stray_case(r, root):
     settings(root, "001-moved", 'MAKEFLAGS+=" X=1"\n')
     # The folder of a package that has left the build.
     settings(root, "004-gone", 'MAKEFLAGS+=" X=1"\n')
-    # A package packages.tsv has acquired, yet this host has not yet cloned it.
-    settings(root, "005-uncloned", 'MAKEFLAGS+=" X=1"\n')
     # Folders of packages the tree has, each holding something other than its
     # makepkg.conf alone: a setting under a misspelt name, a note alongside it,
     # and nothing at all.
@@ -516,11 +548,8 @@ def stray_case(r, root):
     git(kept_upstream, "add", "-A")
     git(kept_upstream, "commit", "--quiet", "-m", "move on")
     head = git(kept, "rev-parse", "HEAD").stdout
-    manifest = os.path.join(root, "packages.tsv")
-    write(manifest, "".join(
-        f"{name}\torigin\thttps://aur.archlinux.org/{name[4:]}.git\n"
-        for name in ("001-kept", "002-moved", "002-filed", "002-confed", "003-misnamed",
-                     "003-noted", "003-emptied", "005-uncloned")))
+    manifest = packages_tsv(root, ("001-kept", "002-moved", "002-filed", "002-confed",
+                                   "003-misnamed", "003-noted", "003-emptied"))
 
     code, record, tail = run_pipeline(root, manifest=manifest)
     message = record.get("message", "")
@@ -541,19 +570,8 @@ def stray_case(r, root):
     r.case("and is recorded as held back", record.get("outcome") == "held-back",
            record.get("outcome"))
     r.case("naming every folder no package directory matches, to be renamed or removed",
-           all(any("renamed" in part and "removed" in part for part in parts(name))
+           all(any(LEFT_OVER_ADVICE in part for part in parts(name))
                for name in ("001-moved", "004-gone")), message or tail)
-    r.case("and the folder of a package packages.tsv lists but the tree has no clone of yet",
-           "005-uncloned" in named, message or tail)
-    # Renaming or removing that folder, as the advice for the others
-    # indicates, would result in losing the setting the package is about
-    # to receive. The record is published, and writes the package tree as
-    # <packages>.
-    r.case("as one whose clone setup-package-clones creates in the tree it names, "
-           "not one to rename or remove",
-           any("setup-package-clones <packages>" in part
-               and "renamed" not in part and "removed" not in part
-               for part in parts("005-uncloned")), parts("005-uncloned"))
     r.case("a folder with a makepkg.cnf in place of its makepkg.conf",
            held("003-misnamed") == ["makepkg.cnf"], message or tail)
     r.case("one with something beside its makepkg.conf",
@@ -572,6 +590,115 @@ def stray_case(r, root):
     r.case("before any clone was pulled", git(kept, "rev-parse", "HEAD").stdout == head)
     r.case("or anything built", not os.listdir(os.path.join(root, "builds")),
            os.listdir(os.path.join(root, "builds")))
+
+
+def uncloned_case(r, root):
+    """One run over a tree that lacks the clones of three packages
+    packages.tsv lists: one sorting ahead of every clone the tree has, one
+    between them, and one after them all.
+
+    The loop builds and stages only the package directories in the tree, so
+    until the run checked for this, each of the three was missing from the
+    repository, and nothing said so.
+
+    packages.d holds nothing here. With a folder for one of the three, the
+    folder, taken for a left-over one, would stop the run before the loop by
+    itself, and the two checks that nothing was pulled and nothing was built
+    would pass even with a check of the clones that came only once the loop
+    has begun."""
+    print("\na run over a tree that has no clone of some packages packages.tsv lists:")
+    kept_upstream, kept = make_clone(root, "002-kept", artefact_time=MARCH)
+    # Never built, so that a run which got past the check would build it, and
+    # the stub would indicate as much.
+    make_clone(root, "004-unbuilt")
+    # The first clone within the tree has a commit to pull, so that a check
+    # made only once the loop has begun would leave a trace.
+    write(os.path.join(kept_upstream, "README"), "moved on\n")
+    git(kept_upstream, "add", "-A")
+    git(kept_upstream, "commit", "--quiet", "-m", "move on")
+    head = git(kept, "rev-parse", "HEAD").stdout
+    uncloned = ["001-uncloned", "003-uncloned", "005-uncloned"]
+    manifest = packages_tsv(root, ("001-uncloned", "002-kept", "003-uncloned",
+                                   "004-unbuilt", "005-uncloned"))
+
+    code, record, tail = run_pipeline(root, manifest=manifest)
+    message = record.get("message", "")
+    named = [line.strip() for line in message.splitlines() if line.startswith("  ")]
+
+    r.case("the run stops", code == 1, f"exit {code}\n{tail}")
+    r.case("and is recorded as held back", record.get("outcome") == "held-back",
+           record.get("outcome"))
+    r.case("naming every package without a clone, not only the first",
+           all(name in named for name in uncloned), message or tail)
+    r.case("and none the tree has a clone of",
+           "002-kept" not in named and "004-unbuilt" not in named, message or tail)
+    # The record is published, and writes the package tree as <packages>.
+    r.case("with the setup-package-clones call that creates them in the tree it names",
+           "setup-package-clones <packages>" in message, message or tail)
+    # A package that moved to another group is listed under its new directory
+    # while its clone is still in the tree under the old one. The call above
+    # would create a second clone beside it, and the loop would build both.
+    r.case("or, for a package that moved to another group, its old clone to rename "
+           "rather than a new one to create",
+           "moved to another group" in message
+           and "rename its old clone instead of creating a new one" in message,
+           message or tail)
+    # The review gate keeps the commit it last accepted under the name of the
+    # directory, and accepts a directory it has no entry for as it stands, so
+    # a clone renamed without its entry would have everything upstream
+    # committed since the last review pass unread. The file named is asked of
+    # the gate: the one it keeps that commit in for a clone of this tree.
+    state = os.path.relpath(load_gate().default_state_path(kept), os.path.join(root, "tree"))
+    r.case("and its entry in the review gate's state, beside the clones, to rename with it",
+           f"Rename its entry in <packages>/{state} as well" in message, message or tail)
+    r.case("or, for a package meant to leave the build, packages.tsv to take its lines out of",
+           "leave the build" in message and "lines out of packages.tsv" in message,
+           message or tail)
+    # A folder left in packages.d would match no package directory once the
+    # lines are out, and the next run would stop at it.
+    r.case("and packages.d to take its folder out of, if it has one",
+           "folder out of packages.d if it has one" in message, message or tail)
+    # ditana-config names the packages an installation asks for, and a package
+    # it still names would no longer be there to install. The stop at a
+    # foreign pre-build hook sets the same condition.
+    r.case("once ditana-config no longer names it",
+           "take it out once ditana-config no longer names it" in message,
+           message or tail)
+    r.case("before any clone was pulled", git(kept, "rev-parse", "HEAD").stdout == head)
+    r.case("or anything built", not os.listdir(os.path.join(root, "builds")),
+           os.listdir(os.path.join(root, "builds")))
+
+
+def uncloned_settings_case(r, root):
+    """One run over a tree that lacks the clones of two packages packages.tsv
+    lists, the second of which already has its folder in packages.d -- a
+    package that arrives in packages.tsv with settings of its own.
+
+    That folder matches no package directory in the tree, as the folder left
+    behind by a package that moved to another group or left the build does.
+    Taken for one of those, it would be named a second time, and with the
+    advice to rename or remove it, which loses the setting the package is
+    meant to get once it is cloned. Named from the side of packages.d alone,
+    as the check of packages.d once named it, it would leave the package
+    without a folder unnamed until the next run."""
+    print("\na run over a tree that has no clone of a package with settings of its own:")
+    make_clone(root, "002-kept", artefact_time=MARCH)
+    settings(root, "005-uncloned-tuned", 'MAKEFLAGS+=" X=1"\n')
+    manifest = packages_tsv(root, ("001-uncloned", "002-kept", "005-uncloned-tuned"))
+
+    code, record, tail = run_pipeline(root, manifest=manifest)
+    message = record.get("message", "")
+    named = [line.strip() for line in message.splitlines() if line.startswith("  ")]
+
+    r.case("stops naming both packages without a clone, the one without a folder too",
+           named == ["001-uncloned", "005-uncloned-tuned"], message or tail)
+    # The advice is recognised by its own words, not by the words rename and
+    # remove: the stop for a package without a clone speaks of renaming as
+    # well, for the clone of a package that moved to another group and for
+    # its entry in the review gate's state.
+    r.case("and the one with a folder once, not again as a folder to rename or remove",
+           named.count("005-uncloned-tuned") == 1 and LEFT_OVER_ADVICE not in message,
+           message or tail)
 
 
 def repository_case(r, root):
@@ -697,6 +824,10 @@ def main():
         run_case(r, root)
     with tempfile.TemporaryDirectory() as root:
         stray_case(r, root)
+    with tempfile.TemporaryDirectory() as root:
+        uncloned_case(r, root)
+    with tempfile.TemporaryDirectory() as root:
+        uncloned_settings_case(r, root)
     with tempfile.TemporaryDirectory() as root:
         pipeline = repository_case(r, root)
         hardened_malloc_case(r, root, pipeline)

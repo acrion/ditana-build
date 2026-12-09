@@ -1,9 +1,18 @@
 # Package directories of the Ditana repository and the git remote each one
 # tracks.
 #
+# Every directory listed here needs its clone in the package tree, which
+# setup-package-clones creates: a run stops before the first package for one
+# that has none. See check_package_clones() in bin/build-ditana-packages.
+#
 # The three-digit prefix is the build order, not decoration: a package that
 # depends on another Ditana package belongs in a later group than the one that
 # provides it. See sorted_subdirs() in bin/build-ditana-packages.
+#
+# A package moved to another group keeps its clone, renamed on every build host
+# together with its entry in .pkgbuild-review-state.json, and its folder in
+# packages.d/ is renamed in the same commit as its lines here: see "Before the
+# first package is touched" in README.md.
 #
 # The fetch URLs also decide whether a package can execute a pre-build hook:
 # only one whose every URL listed here resides under git@github.com:acrion/ may

@@ -151,6 +151,10 @@ def hook_cases(r, root):
     r.case("or taking it out of the build once ditana-config no longer names it",
            "take it out of the build" in said
            and "once ditana-config no longer names it" in said, said)
+    # With its clone and its lines out, a folder the package has in
+    # packages.d matches no package directory, and the next run stops at it.
+    r.case("its folder in packages.d included, if it has one",
+           "its folder out of packages.d if it has one" in said, said)
     r.case("and says that deleting the hook in the clone does not help",
            "Deleting the hook in the clone does not help" in said, said)
 
@@ -388,18 +392,41 @@ def link_case(r, root):
                subdir="packaging/arch")
     link = os.path.join(tree, "build-ditana-packages")
     os.symlink(os.path.join(HERE, "build-ditana-packages"), link)
+    # The packages.tsv this repository ships lists every package, and a run
+    # over a tree without their clones stops before the first package. So the
+    # run reads the lines that file has for 003-ditana-assistant and no other,
+    # and whether its hook may run still hangs on them.
+    shipped = os.path.realpath(os.path.join(HERE, "..", "packages.tsv"))
+    with open(shipped) as fh:
+        ours = [line for line in fh if line.split("\t")[0] == "003-ditana-assistant"]
+    manifest = os.path.join(root, "manifest", "packages.tsv")
+    write(manifest, "".join(ours))
     # Loaded via the link, the module receives the __file__ value that the
     # script's initiation through the link provides, and the pipeline must
-    # locate packages.tsv independently.
-    code, record, tail = run_pipeline(root, tree, script=link)
+    # locate its helpers independently.
+    code, record, tail = run_pipeline(root, tree, script=link, manifest=manifest)
     status = {p["name"]: p["status"] for p in record.get("packages", [])}
 
     r.case("completes, with the helpers found beside the real script",
            code == 0 and record.get("outcome") == "built",
            f"exit {code}\n{record.get('message') or tail}")
-    r.case("and packages.tsv as well, by which the hook of 003-ditana-assistant is ours",
+    r.case("with 003-ditana-assistant current, its hook ours by the line packages.tsv ships for it",
            status.get("003-ditana-assistant") == "current",
            record.get("message") or tail)
+
+    # The run read the manifest above in place of the packages.tsv the
+    # pipeline finds by itself, so where it finds one is asked of the module,
+    # loaded through the link from within the tree as the run loads it.
+    # Searched beside the link, packages.tsv would be missing, and every run
+    # would stop before the first package.
+    started_in = os.getcwd()
+    os.chdir(tree)
+    try:
+        found = load_pipeline(link).MANIFEST
+    finally:
+        os.chdir(started_in)
+    r.case("and packages.tsv is found beside the real script as well",
+           os.path.realpath(found) == shipped and os.path.isfile(found), found)
 
 
 def main():
