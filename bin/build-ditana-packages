@@ -1385,10 +1385,10 @@ def package_remotes():
     ...     "# directory<TAB>remote-name<TAB>fetch-url",
     ...     "001-paru\\torigin\\thttps://aur.archlinux.org/paru.git",
     ...     "",
-    ...     "001-hardened_malloc\\tacrion\\tgit@github.com:acrion/hardened_malloc_aur.git",
-    ...     "001-hardened_malloc\\torigin\\thttps://aur.archlinux.org/hardened_malloc.git",
+    ...     "001-wdisplays-persistent\\torigin\\thttps://aur.archlinux.org/wdisplays-persistent.git",
+    ...     "001-wdisplays-persistent\\tupstream\\thttps://aur.archlinux.org/wdisplays.git",
     ... ])
-    {'001-paru': ['https://aur.archlinux.org/paru.git'], '001-hardened_malloc': ['git@github.com:acrion/hardened_malloc_aur.git', 'https://aur.archlinux.org/hardened_malloc.git']}
+    {'001-paru': ['https://aur.archlinux.org/paru.git'], '001-wdisplays-persistent': ['https://aur.archlinux.org/wdisplays-persistent.git', 'https://aur.archlinux.org/wdisplays.git']}
     """
     with open(MANIFEST) as fh:
         return package_remotes.parse(fh.read().splitlines())
@@ -1414,13 +1414,13 @@ def is_ours(urls):
     True
 
     Every remote has to be ours, not merely one of them. What the other one
-    carries still reaches the clone: 001-hardened_malloc follows our fork, and
-    what is pushed to the AUR comes in only through a merge into it -- but it
-    does come in, and a hook that arrives that way is one the review gate does
-    not look at:
+    carries still reaches the clone: a package built from a fork of ours that
+    keeps its AUR origin as a second remote takes in what is pushed to the AUR
+    only through a merge into the fork -- but it does come in, and a hook that
+    arrives that way is one the review gate does not look at:
 
-    >>> is_ours(["git@github.com:acrion/hardened_malloc_aur.git",
-    ...          "https://aur.archlinux.org/hardened_malloc.git"])
+    >>> is_ours(["git@github.com:acrion/mixed.git",
+    ...          "https://aur.archlinux.org/mixed.git"])
     False
 
     The organisation is matched as a whole, so an account whose name merely

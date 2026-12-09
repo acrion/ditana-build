@@ -154,9 +154,10 @@ def hook_cases(r, root):
     r.case("and says that deleting the hook in the clone does not help",
            "Deleting the hook in the clone does not help" in said, said)
 
-    # 001-hardened_malloc has this shape: a fork of ours beside its AUR
-    # origin. The message names the remote that decides, which is the one a
-    # person must examine.
+    # 004-mixed has the shape of a package built from a fork of ours that
+    # keeps its AUR origin as a second remote, to merge what is pushed there.
+    # The message names the remote that decides, which is the one a person
+    # must examine.
     pkg = package("004-mixed")
     said = stop("004-mixed", pkg) or ""
     r.case("one remote elsewhere is enough, and the message names it",
