@@ -39,10 +39,10 @@ half days. That is the price of the guarantee, not a defect.
 | `bin/build-ditana-packages` | The pipeline: pull, review, decide, build, sign, upload, `repo-add` |
 | `bin/signing-keys-test` | Controls for the upstream signing keys a package names: only keys currently held by the host are refreshed, and a source signed using any different key halts the run with the command that imports it |
 | `bin/pre-build-hook-test` | Controls for the pre-build hook: it runs for a package of our own, and a hook in any other clone stops the run by name, regardless of whether that package is due to be rebuilt |
-| `bin/package-settings-test` | Controls for `packages.d/`: the sudo rule compared with the call, what each build reads and under what condition a setting triggers a rebuild of its package (also for a PKGBUILD located in a subdirectory of its clone), a folder that no package directory matches, a folder containing something other than its `makepkg.conf` alone, a file named like a package directory, every package `packages.tsv` lists but the tree has no clone of, named in a stop that comes before its folder could be taken for a left-over one, every clone that `packages.tsv` has no line for or whose branch follows a remote that is not, by name and URL, one of its lines there, a package that moved to another group named once, under its new directory, and how the setting for hardened_malloc affects `make` |
+| `bin/package-settings-test` | Controls for `packages.d/`: the sudo rule compared with the call, what each build reads and under what condition a setting triggers a rebuild of its package (also for a PKGBUILD located in a subdirectory of its clone), a folder that no package directory matches, a folder containing something other than its `makepkg.conf` alone, a file named like a package directory, every package `packages.tsv` lists but the tree has no clone of, named in a stop that comes before its folder could be taken for a left-over one, every clone that `packages.tsv` has no line for or whose branch follows a remote that is not, by name and URL, one of its lines there, a package that moved to another group named once, under its new directory, and its clone, once renamed, going through the review gate, and how the setting for hardened_malloc affects `make` |
 | `bin/publish-ditana-build` | Signs and publishes what a keyless build host produced, and releases it |
 | `bin/pkgbuild-review-gate` | Classifies what each `git pull` brought in; stops the run for anything not safe by construction |
-| `bin/pkgbuild-review-gate-test` | 44 test scenarios for the gate – 30 malicious attempts, 14 harmless modifications |
+| `bin/pkgbuild-review-gate-test` | 46 test scenarios for the gate – 29 malicious attempts, 14 harmless modifications, and 3 lists of the files that reach makepkg, with the `install=` file named literally or through a variable – and controls for the commit it reviews a pull from: kept under the URL a clone pulls from, so that a renamed or fresh clone keeps it and one that comes to pull from elsewhere does not, a stop for a URL nothing has been accepted for yet, which says that the state file is missing only where it is, names what goes into the build to read, and says that the PKGBUILD may name an install file inside a package function, to be read as well, an error for a clone that pulls from no remote or a directory git cannot answer about, the conversion of a state file kept by directory, which a clone git cannot answer about leaves as it was, and that the documentation gives `--accept` with `--new` and says that the gate does not see an install file set inside a package function |
 | `bin/makepkg-srcdest-preflight` | Detects cached VCS clones makepkg would refuse, before hours are spent |
 | `bin/clone-preflight` | Detects package clones `git pull` would refuse, and names each one of them |
 | `bin/clone-preflight-test` | Controls for that, checked against what git itself does |
@@ -79,7 +79,7 @@ The first check compares the package tree with `packages.tsv`. The loop builds a
 
 The second check compares them from the side of the tree. Every clone there needs its lines in `packages.tsv`, and the remote its checked-out branch follows, the one `git pull` fetches from, has to be one of them, by name and URL. `setup-package-clones` adds what is missing, a clone or a remote of one, but changes neither the fetch URL of a remote a clone already has nor the remote its branch follows, so a clone made after an older `packages.tsv` would otherwise go on pulling from wherever it always did, and the loop builds every clone it finds, listed or not; whether a package may run its pre-build hook, too, is decided by its lines in `packages.tsv`, not by what its clone pulls. Such a clone stops the run, and every one of them is named, with the remote it follows and the lines `packages.tsv` has for it. It is settled by hand: with `git remote set-url`, `git remote rename` or `git branch --set-upstream-to`, until its branch follows one of its lines, or, where the clone is the one that is right, by correcting its lines in `packages.tsv`; a clone without lines is given them, or taken out of the tree. Its other remotes do not matter, since the pipeline never fetches them. The URL that counts is the one git fetches from, so a `url.<base>.insteadOf` in git's configuration that rewrites it to another place counts as pulling from elsewhere as well. Such a clone is named with both URLs, the one its remote holds and the one git rewrites it to, and it is the rule that has to go: `git remote set-url` changes the URL the remote holds, not what the rule makes of it. Credentials a URL carries are left out of what the stop says, since that goes to the push service as it stands and into the public run record. A clone whose HEAD is detached, or whose branch follows no remote, is left to `clone-preflight`, which names it, and why `git pull` cannot update it.
 
-A package that moves to another group keeps its clone: on every build host, the clone is renamed to the new directory, since beside a new one the old clone would stop the run, as one that `packages.tsv` has no line for. Its entry in `.pkgbuild-review-state.json`, which sits beside the package directories, is renamed with it. The review gate keeps the commit it last accepted under the name of the directory, and it accepts a directory without an entry, at its first run, as it stands: renamed without its entry, a clone would have everything upstream committed since the last review pass unread. Where a new clone has been made all the same, the old clone's entry is renamed to the new directory before the old clone leaves the tree. In this repository, the package's folder in `packages.d/`, if it has one, is renamed in the same commit as its lines in `packages.tsv`.
+A package that moves to another group keeps its clone: on every build host, the clone is renamed to the new directory, since beside a new one the old clone would stop the run, as one that `packages.tsv` has no line for. In this repository, the package's folder in `packages.d/`, if it has one, is renamed in the same commit as its lines in `packages.tsv`.
 
 A package leaves the build once ditana-config no longer names it, with its clone taken out of the tree, its lines taken out of `packages.tsv`, and its folder taken out of `packages.d/` if it has one: taking out the clone alone stops the run, taking out the lines alone stops it at the clone left without them, and a folder left in `packages.d/` stops it as well. The folders in `packages.d/` are checked next; the section on a package's own build settings below says how.
 
@@ -109,6 +109,34 @@ very file under suspicion. Everything is derived from a static, quote- and
 here-document-aware scan, and it fails closed when the scan is unsure. The
 comparison baseline is the last accepted commit, not the previous `HEAD`, so a
 finding cannot be buried by a later harmless commit.
+
+The last accepted commit is kept in `.pkgbuild-review-state.json`, beside the
+package directories, under the URL of the remote the clone's checked-out
+branch follows: the one `git pull` fetches from, as git's configuration
+rewrites it, and the one the check before the first package compares with
+`packages.tsv`. A clone that is renamed, or made afresh from that URL, keeps
+it, and a clone that comes to pull from somewhere else has none. For a URL
+without one the gate stops the run, rather than take what it finds as its
+starting point. Either the package is new, or its clone pulls from another URL
+than before: then everything that goes into its build is read. The stop names
+the PKGBUILD, its local sources and the `install=` file set outside any
+function, each with the command that shows it. The gate does not see an
+install file set inside a package function, so the stop says that the
+PKGBUILD may name one, to be read as well. What was read is accepted with
+`pkgbuild-review-gate <clone> --new <commit> --accept`, naming the commit that
+was read, as the stop does. Without `--new`, `--accept` records the commit
+checked out when it is typed, and a run in between may have pulled past the
+one that was read. Or the build host is new and lacks the file, which is then
+copied from a build host that has it; the stop says the file is missing only
+where it is. A file no gate keeping commits by URL has read yet keeps each
+commit under the name of the package directory. The gate converts it the first
+time it reads it: each entry goes to the URL its clone in the tree pulls from,
+and an entry is dropped whose clone is not there, whose clone pulls from no
+remote, or that disagrees with another entry about the commit for the same
+URL, so that its package stops the run until it has been read again. The gate
+says what it converted. Where git cannot answer about a clone at all, as for a
+gate run by another user than the one owning the clones, it leaves the file as
+it was and stops with an error that says so.
 
 **What it does not do:** it reviews packaging metadata, not upstream source
 code. For a `-git` package the upstream commit itself is unreviewed by design.
@@ -246,7 +274,7 @@ The harness records how far it got – `checking-medium`, `installing`, `install
 Standing one up takes more than a checkout: a package tree seeded from a host that already has one, a chroot, a signing key, SSH access to the publish servers, and – for a host that tests what it built – an installation medium to test with. [`docs/build-host.md`](docs/build-host.md) is the
 recipe, in the order it has to happen.
 
-One thing there is worth knowing before it bites. The record of which upstream commit was last reviewed for each package lives beside the package tree and in no repository. A host set up without it starts from nothing, accepts whatever upstream happens to be at, and says nothing about it.
+One thing there is worth knowing before it bites. The record of which upstream commit was last reviewed for each package lives beside the package tree and in no repository. A host set up without it stops at the first package and names every other one as waiting for the same decision, until the file is copied from a host that has it, or every package has been read and accepted by hand.
 
 ## It does not depend on a maintenance mechanism
 

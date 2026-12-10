@@ -17,10 +17,9 @@
 # depends on another Ditana package belongs in a later group than the one that
 # provides it. See sorted_subdirs() in bin/build-ditana-packages.
 #
-# A package moved to another group keeps its clone, renamed on every build host
-# together with its entry in .pkgbuild-review-state.json, and its folder in
-# packages.d/ is renamed in the same commit as its lines here: see "Before the
-# first package is touched" in README.md.
+# A package moved to another group keeps its clone, renamed on every build
+# host, and its folder in packages.d/ is renamed in the same commit as its
+# lines here: see "Before the first package is touched" in README.md.
 #
 # The fetch URLs also decide whether a package can execute a pre-build hook:
 # only one whose every URL listed here resides under git@github.com:acrion/ may

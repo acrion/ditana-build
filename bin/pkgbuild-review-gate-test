@@ -11,15 +11,26 @@ The ATTACKS are modelled on the shapes the AUR supply-chain attack of 2026 used
 payload appended to package() -- plus the evasion tricks a static reviewer has
 to survive: a `#` that is not a comment, a payload hidden in a here-document.
 
+The last group runs the gate as the pipeline does, without naming the
+revision before the pull, and asks about the commit it then reviews from: the
+one it accepted last for the URL the clone pulls from, none for a URL it has
+not accepted anything for yet, and those of a state file kept by directory,
+as until 2026-12. It holds README.md and docs/build-host.md to the --accept
+the stop gives, and to the files it names, too.
+
 Run:  ./pkgbuild-review-gate-test
 """
 
+import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
 
 GATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pkgbuild-review-gate")
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 BASE = """\
 # Maintainer: Alice Upstream <alice@example.org>
@@ -260,8 +271,22 @@ def run(cmd, cwd=None):
     return r
 
 
+def follow_a_remote(repo):
+    """Have the branch of repo follow a remote, as the branch of a clone does.
+
+    The gate keeps the commit it accepts on a pass under the URL of that
+    remote, and a repository that pulls from no remote is one it cannot
+    decide about. Nothing is fetched from it: git reads the URL from the
+    configuration."""
+    run(["git", "remote", "add", "origin", "https://aur.archlinux.org/demo.git"], cwd=repo)
+    branch = run(["git", "symbolic-ref", "--short", "HEAD"], cwd=repo).stdout.strip()
+    run(["git", "config", f"branch.{branch}.remote", "origin"], cwd=repo)
+    run(["git", "config", f"branch.{branch}.merge", f"refs/heads/{branch}"], cwd=repo)
+
+
 def build_repo(tmp, new_pkgbuild, extra_new=None, extra_old=None, old_pkgbuild=BASE):
     run(["git", "init", "-q", tmp])
+    follow_a_remote(tmp)
     run(["git", "config", "user.email", "t@t"], cwd=tmp)
     run(["git", "config", "user.name", "t"], cwd=tmp)
     files = {"PKGBUILD": old_pkgbuild, "local-fix.patch": PATCH, "demo.install": INSTALL,
@@ -287,6 +312,453 @@ def verdict(tmp, old, new):
     r = run([sys.executable, GATE, tmp, "--old", old, "--new", new,
              "--state", os.path.join(tmp, "state.json")])
     return r.returncode, r.stdout.strip()
+
+
+# --- the commit accepted last ----------------------------------------------
+#
+# The cases above name both revisions. Run without --old, as the pipeline runs
+# it after each pull, the gate reviews from the commit it accepted last for the
+# clone, kept in .pkgbuild-review-state.json beside the package directories.
+
+STATE = ".pkgbuild-review-state.json"
+
+# git without this host's configuration, for the gate as well: a
+# url.<base>.insteadOf there would change the URL a clone pulls from, which is
+# what the accepted commit is kept under. And an identity to commit with.
+GIT_ENV = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null",
+               GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+
+
+def git_in(repo, *args):
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, env=GIT_ENV)
+    if r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} in {repo}: {r.stderr}")
+    return r.stdout.strip()
+
+
+def commit_files(repo, files, message):
+    for name, content in files.items():
+        with open(os.path.join(repo, name), "w") as fh:
+            fh.write(content)
+    git_in(repo, "add", "-A")
+    git_in(repo, "commit", "-q", "-m", message)
+
+
+def clone_of(upstream, clone):
+    os.makedirs(os.path.dirname(clone), exist_ok=True)
+    git_in(os.path.dirname(clone), "clone", "-q", upstream, clone)
+    return clone
+
+
+def upstream_and_clone(root, name, pkgbuild=BASE):
+    """An upstream holding the package, with pkgbuild as its PKGBUILD, and its
+    clone in root/tree/name, whose branch follows origin at the upstream, as
+    setup-package-clones leaves one."""
+    upstream = os.path.join(root, "remotes", name)
+    os.makedirs(upstream)
+    git_in(upstream, "init", "-q", "--initial-branch=master")
+    commit_files(upstream, {"PKGBUILD": pkgbuild, "local-fix.patch": PATCH,
+                            "demo.install": INSTALL, "README": "hello\n"}, "base")
+    return upstream, clone_of(upstream, os.path.join(root, "tree", name))
+
+
+def gate(clone, *args, env=None):
+    """The gate run on clone with the state beside it, as the pipeline runs it,
+    with env added to its environment."""
+    return subprocess.run([sys.executable, GATE, clone, *args],
+                          capture_output=True, text=True, env={**GIT_ENV, **(env or {})})
+
+
+def state_beside(clone):
+    """The state file beside clone, or None where there is none."""
+    try:
+        with open(os.path.join(os.path.dirname(clone), STATE)) as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return None
+
+
+def parsed(text):
+    try:
+        return json.loads(text)
+    except ValueError:
+        return {}
+
+
+# What a pull brings: a change that is safe by construction, and one that
+# stops the run.
+BUMP = {"PKGBUILD": sub(BASE, "pkgrel=1", "pkgrel=2")}
+SWAP = {"PKGBUILD": ATTACKS["source host swapped"](BASE)}
+
+# A package with an install file, beside the local source every one here has,
+# named through a variable, as seven of the packages built here name theirs.
+WITH_INSTALL = sub(BASE, "pkgrel=1", "pkgrel=1\ninstall=${pkgname}.install")
+
+# A split package, which sets install= inside the package function of the
+# package the file belongs to, as backintime and the nvidia utils do.
+SPLIT_INSTALL = sub(sub(BASE, "pkgname=demo", "pkgbase=demo\npkgname=('demo' 'demo-docs')"),
+                    "package() {\n",
+                    'package_demo-docs() {\n  mkdir -p "$pkgdir/usr/share/doc/demo"\n}\n\n'
+                    "package_demo() {\n  install=demo.install\n")
+
+
+def state_cases(check):
+    with tempfile.TemporaryDirectory() as root:
+        upstream, clone = upstream_and_clone(root, "001-demo")
+        state = os.path.join(root, "tree", STATE)
+        head = git_in(clone, "rev-parse", "HEAD")
+        r = gate(clone)
+        said = r.stdout + r.stderr
+        # Until 2026-12 the gate took what it found as the starting point for
+        # a clone it had no entry for. That is right only on the host that has
+        # been building the package: on a new host the clones come fresh from
+        # upstream, and a package whose clone comes to pull from another URL
+        # would bring whatever is there unread.
+        check("a clone whose URL has no commit accepted stops the run", r.returncode == 2, said)
+        check("and nothing is taken as accepted", state_beside(clone) is None,
+              state_beside(clone))
+        check("saying that the package is new, or that the build host is and lacks the file",
+              "new package" in said and f"new build host and {state} is missing" in said, said)
+        check("with the PKGBUILD to read for a new package, and the --accept that records it",
+              f"git -C {clone} show {head[:8]}:PKGBUILD" in said
+              and f"{clone} --new {head[:8]} --accept" in said, said)
+        check("and the file to copy, for a new build host, from one that has it",
+              f"copy {state} from a build host that has it" in said, said)
+        r = gate(clone, "--json")
+        check("--json gives the stop as well",
+              r.returncode == 2 and parsed(r.stdout).get("verdict") == "abort"
+              and [f.get("rule") for f in parsed(r.stdout).get("findings", [])]
+              == ["never-accepted"], r.stdout + r.stderr)
+
+        r = gate(clone, "--accept")
+        kept = state_beside(clone) or {}
+        # Kept under the name of the directory, as until 2026-12, the entry
+        # was lost to a clone renamed for a package that moved to another
+        # group, or made afresh under its new name.
+        check("--accept keeps the commit under the URL the clone's branch follows, not under "
+              "the name of its directory",
+              r.returncode == 0 and list(kept) == [upstream]
+              and kept[upstream].get("reviewed") == head, f"{r.stdout}{r.stderr}{kept}")
+        commit_files(upstream, BUMP, "bump pkgrel")
+        git_in(clone, "pull", "-q")
+        r = gate(clone)
+        check("from which a pull that is safe by construction passes", r.returncode == 0,
+              r.stdout + r.stderr)
+
+        # A package new to a host that has the file. Told that the file is
+        # missing, the host would be sent to copy from another a file it has.
+        _, other = upstream_and_clone(root, "002-other", pkgbuild=WITH_INSTALL)
+        other_head = git_in(other, "rev-parse", "HEAD")
+        r = gate(other)
+        said = r.stdout + r.stderr
+        check("where the file is there, the stop says that the package is new, or that its "
+              "clone pulls from another URL than before, and not that the file is missing",
+              r.returncode == 2
+              and "new package, or its clone pulls from another URL than before" in said
+              and "missing" not in said and f"copy {state}" not in said, said)
+        # The PKGBUILD is not all that goes into the build: the install file
+        # runs as root on every machine the package reaches, and a local
+        # source is compiled in. Told to read the PKGBUILD, a person would
+        # accept those unread.
+        check("naming what goes into the build to read, the install file, named through a "
+              "variable, and the local source beside the PKGBUILD, and nothing that does not",
+              all(f"git -C {other} show {other_head[:8]}:{path}" in said
+                  for path in ("PKGBUILD", "demo.install", "local-fix.patch"))
+              and ":README" not in said, said)
+        # The gate does not look into a package function for an install=, so
+        # the stop cannot name the file a split package sets there. Told only
+        # to read what is named, a person would accept that file unread.
+        _, split = upstream_and_clone(root, "002-split", pkgbuild=SPLIT_INSTALL)
+        r = gate(split)
+        check("and saying that the PKGBUILD may name an install file that is not among those, "
+              "as inside a package function, to be read as well",
+              r.returncode == 2 and "names an install file not listed here" in r.stdout
+              and "inside a package function, read that as well" in r.stdout,
+              r.stdout + r.stderr)
+        # A PKGBUILD the scan cannot make sense of tells nothing for certain
+        # about what else the build reads.
+        _, unscannable = upstream_and_clone(root, "003-unscannable",
+                                            pkgbuild=BASE + "x=`unterminated\n")
+        unscannable_head = git_in(unscannable, "rev-parse", "HEAD")
+        r = gate(unscannable)
+        check("and for a PKGBUILD the scan cannot make sense of, the PKGBUILD, saying that what "
+              "else goes into the build cannot be told",
+              r.returncode == 2 and f"show {unscannable_head[:8]}:PKGBUILD" in r.stdout
+              and "cannot be told" in r.stdout and ":local-fix.patch" not in r.stdout,
+              r.stdout + r.stderr)
+
+    # The stop gives the --accept that records the commit it names, and the
+    # documentation gives the same: without --new, --accept records the commit
+    # checked out when it is typed, and a run that pulled after the reading
+    # would have what it brought taken as read.
+    for doc in ("README.md", os.path.join("docs", "build-host.md")):
+        with open(os.path.join(REPO, doc)) as fh:
+            text = fh.read()
+        commands = re.findall(r"`([^`]*pkgbuild-review-gate[^`]*--accept[^`]*)`", text)
+        check(f"{doc} gives --accept with --new and the commit that was read",
+              bool(commands) and all("--new <" in command for command in commands), commands)
+        # Nor does it promise more than the stop names: the gate does not see
+        # an install file set inside a package function, and a person reading
+        # only what the stop names would accept that file unread.
+        flat = " ".join(text.split())
+        check(f"{doc} says that the gate does not see an install file set inside a package "
+              "function", "The gate does not see an install file set inside a package function"
+              in flat, re.findall(r"[^.]*install file[^.]*\.", flat))
+
+    # What was pulled since is reviewed from the commit accepted last, and
+    # stops the run for what it is, not for want of an entry.
+    with tempfile.TemporaryDirectory() as root:
+        upstream, clone = upstream_and_clone(root, "001-demo")
+        gate(clone, "--accept")
+        commit_files(upstream, SWAP, "download from elsewhere")
+        git_in(clone, "pull", "-q")
+        renamed = os.path.join(root, "tree", "002-demo")
+        os.rename(clone, renamed)
+        r = gate(renamed)
+        check("a clone renamed, as for a package that moved to another group, keeps it, and "
+              "what it pulled since is reviewed from there",
+              r.returncode == 2 and "source-changed" in r.stdout
+              and "never-accepted" not in r.stdout, r.stdout + r.stderr)
+
+    with tempfile.TemporaryDirectory() as root:
+        upstream, clone = upstream_and_clone(root, "001-demo")
+        gate(clone, "--accept")
+        commit_files(upstream, SWAP, "download from elsewhere")
+        host = os.path.join(root, "other-host")
+        fresh = clone_of(upstream, os.path.join(host, "002-demo"))
+        shutil.copy(os.path.join(root, "tree", STATE), os.path.join(host, STATE))
+        r = gate(fresh)
+        check("and so does a clone made afresh under another name, on a host the file was "
+              "copied to",
+              r.returncode == 2 and "source-changed" in r.stdout
+              and "never-accepted" not in r.stdout, r.stdout + r.stderr)
+
+    # A package that comes to pull from elsewhere has nothing accepted there,
+    # whatever its clone is called: kept under the name of the directory, the
+    # commit accepted from the old source would let a change pass that nobody
+    # read where it now comes from.
+    with tempfile.TemporaryDirectory() as root:
+        upstream, clone = upstream_and_clone(root, "001-demo")
+        gate(clone, "--accept")
+        fork = clone_of(upstream, os.path.join(root, "remotes", "fork"))
+        commit_files(fork, BUMP, "bump pkgrel")
+        git_in(clone, "remote", "set-url", "origin", fork)
+        git_in(clone, "pull", "-q")
+        r = gate(clone)
+        check("a clone whose remote comes to another URL stops, though what it pulled from "
+              "there would pass",
+              r.returncode == 2 and "never-accepted" in r.stdout and fork in r.stdout,
+              r.stdout + r.stderr)
+
+    # The URL is the one git fetches from, the one the check before the first
+    # package compares with packages.tsv, rewritten where git's configuration
+    # rewrites it. The URL the remote holds names where the clone used to pull
+    # from.
+    with tempfile.TemporaryDirectory() as root:
+        upstream, clone = upstream_and_clone(root, "001-demo")
+        gate(clone, "--accept")
+        mirror = clone_of(upstream, os.path.join(root, "remotes", "mirror"))
+        commit_files(mirror, BUMP, "bump pkgrel")
+        git_in(clone, "config", f"url.{mirror}.insteadOf", upstream)
+        git_in(clone, "pull", "-q")
+        r = gate(clone)
+        check("and so does one whose URL a rule in git's configuration rewrites to another",
+              r.returncode == 2 and "never-accepted" in r.stdout and mirror in r.stdout,
+              r.stdout + r.stderr)
+
+    # A clone that pulls from no remote has no URL to keep anything under, and
+    # the gate does not fall back to anything else. In the pipeline,
+    # clone-preflight stops such a clone before the loop.
+    with tempfile.TemporaryDirectory() as root:
+        upstream, clone = upstream_and_clone(root, "001-demo")
+        gate(clone, "--accept")
+        before = state_beside(clone)
+        git_in(clone, "checkout", "-q", "--detach")
+        r = gate(clone)
+        check("a clone whose HEAD is detached pulls from no remote, and the gate cannot decide",
+              r.returncode == 1 and "pulls from no remote" in r.stderr, r.stdout + r.stderr)
+        r = gate(clone, "--accept")
+        check("nor keep a commit for it",
+              r.returncode == 1 and state_beside(clone) == before, f"{r.stdout}{r.stderr}"
+              f"{state_beside(clone)}")
+        # Nor does a branch that follows ".", another branch of the clone
+        # itself, or a remote without a URL: git gives "." or the name of the
+        # remote as the URL to fetch from, and kept under that, the commit
+        # would be taken for one kept under the name of a directory, which the
+        # next conversion drops.
+        git_in(clone, "checkout", "-q", "master")
+        git_in(clone, "branch", "-q", "elsewhere")
+        git_in(clone, "branch", "-q", "--set-upstream-to=elsewhere", "master")
+        r = gate(clone, "--accept")
+        check("nor for one whose branch follows another branch of the clone itself",
+              r.returncode == 1 and "another branch of the clone itself" in r.stderr
+              and state_beside(clone) == before, f"{r.stdout}{r.stderr}{state_beside(clone)}")
+        git_in(clone, "config", "branch.master.remote", "nowhere")
+        r = gate(clone, "--accept")
+        check("or a remote without a URL",
+              r.returncode == 1 and "nowhere, a remote without a URL" in r.stderr
+              and state_beside(clone) == before, f"{r.stdout}{r.stderr}{state_beside(clone)}")
+
+    # git failing says nothing about the branch of a clone, and a directory
+    # that is no repository is said to be none, not one whose HEAD is
+    # detached or whose branch follows no remote.
+    with tempfile.TemporaryDirectory() as root:
+        directory = os.path.join(root, "tree", "001-demo")
+        os.makedirs(directory)
+        # git looks for a repository in the directories above it as well, and
+        # none of those belongs to the case.
+        r = gate(directory, env={"GIT_CEILING_DIRECTORIES": root})
+        check("a directory that is no repository is said to be none, not a clone that pulls "
+              "from no remote",
+              r.returncode == 1 and "not a git repository" in r.stderr
+              and "pulls from no remote" not in r.stderr, r.stdout + r.stderr)
+
+    # A file the build hosts hold keeps each commit under the name of the
+    # package directory, as the gate did until 2026-12, until a gate that
+    # keeps them under URLs has read it. The gate converts such a file the
+    # first time it reads it, instead of stopping every package for want of
+    # an entry under its URL.
+    with tempfile.TemporaryDirectory() as root:
+        tree = os.path.join(root, "tree")
+        upstream, kept = upstream_and_clone(root, "001-kept")
+        accepted = git_in(kept, "rev-parse", "HEAD")
+        commit_files(upstream, BUMP, "bump pkgrel")
+        git_in(kept, "pull", "-q")
+        _, detached = upstream_and_clone(root, "002-detached")
+        git_in(detached, "checkout", "-q", "--detach")
+        # Two clones of one upstream, accepted at different commits. Until
+        # 2026-12 the gate accepted a clone it had no entry for as it stood,
+        # so one of the two commits may never have been read.
+        twin_upstream, twin = upstream_and_clone(root, "003-twin")
+        first = git_in(twin, "rev-parse", "HEAD")
+        commit_files(twin_upstream, BUMP, "bump pkgrel")
+        second = git_in(clone_of(twin_upstream, os.path.join(tree, "004-twin")),
+                        "rev-parse", "HEAD")
+        # Two clones of one upstream that agree.
+        same_upstream, same = upstream_and_clone(root, "005-same")
+        clone_of(same_upstream, os.path.join(tree, "006-same"))
+        same_head = git_in(same, "rev-parse", "HEAD")
+        # An entry under the URL already, and one under the directory whose
+        # clone pulls from it, at another commit.
+        mixed_upstream, mixed = upstream_and_clone(root, "008-mixed")
+        mixed_first = git_in(mixed, "rev-parse", "HEAD")
+        commit_files(mixed_upstream, BUMP, "bump pkgrel")
+        git_in(mixed, "pull", "-q")
+        mixed_second = git_in(mixed, "rev-parse", "HEAD")
+        # A branch that follows no remote, which git answers by an exit
+        # status of its own rather than by failing, and one that follows
+        # another branch of the clone itself.
+        _, untracked = upstream_and_clone(root, "009-untracked")
+        git_in(untracked, "branch", "--unset-upstream")
+        _, local = upstream_and_clone(root, "010-local")
+        git_in(local, "branch", "-q", "elsewhere")
+        git_in(local, "branch", "-q", "--set-upstream-to=elsewhere", "master")
+
+        def entry(sha):
+            return {"reviewed": sha, "subject": "base"}
+
+        old = {"001-kept": entry(accepted), "002-detached": entry(accepted),
+               "003-twin": entry(first), "004-twin": entry(second),
+               "005-same": entry(same_head), "006-same": entry(same_head),
+               "007-gone": entry(accepted),
+               "008-mixed": entry(mixed_first), mixed_upstream: entry(mixed_second),
+               "009-untracked": entry(accepted), "010-local": entry(accepted)}
+        with open(os.path.join(tree, STATE), "w") as fh:
+            json.dump(old, fh)
+
+        r = gate(kept)
+        said = r.stdout
+        converted = state_beside(kept) or {}
+        check("a file keyed by directory, as until 2026-12, is converted the first time the "
+              "gate reads it, an entry going to the URL its clone pulls from now",
+              f"001-kept -> {upstream}" in said and upstream in converted, said)
+        check("from which the gate reviews what that clone pulled since, and passes it",
+              r.returncode == 0 and f"pass  {kept} ({accepted[:8]}.." in said,
+              said + r.stderr)
+        check("an entry without a clone in the tree is dropped",
+              "007-gone: dropped" in said and "007-gone" not in converted, said)
+        check("and so is one whose clone pulls from no remote, its HEAD detached or its branch "
+              "following none",
+              "002-detached: dropped" in said and "002-detached" not in converted
+              and "009-untracked: dropped" in said and "009-untracked" not in converted, said)
+        check("or following another branch of the clone itself, rather than kept under \".\"",
+              "010-local: dropped" in said and "." not in converted, said)
+        check("entries that come to one URL with different commits are dropped together",
+              "003-twin: dropped" in said and "004-twin: dropped" in said
+              and twin_upstream not in converted, said)
+        check("along with an entry the file kept under that URL already",
+              "008-mixed: dropped" in said and f"{mixed_upstream}: dropped" in said
+              and mixed_upstream not in converted, said)
+        check("while entries that come to one URL with the same commit keep it",
+              f"005-same -> {same_upstream}" in said and f"006-same -> {same_upstream}" in said
+              and converted.get(same_upstream) == entry(same_head), said)
+        check("leaving no entry under the name of a directory",
+              sorted(converted) == sorted([upstream, same_upstream]), converted)
+        # A line for every package of the tree: said first, on the first run
+        # after the change, it would fill the notification the pipeline cuts
+        # at 1500 characters, and push out what stopped the run, if anything.
+        check("and saying what it converted after its verdict",
+              "pass  " in said and "converted " in said
+              and said.index("pass  ") < said.index("converted "), said)
+
+    # Run by another user than the one owning the clones, as by root on a
+    # build host, the gate meets git refusing every clone for "dubious
+    # ownership", stood in for here by the switch git's own tests use for it.
+    # That says nothing about where a clone pulls from: taken for a clone that
+    # pulls from no remote, each would lose its entry, and every package
+    # would stop the run until a person had read it again.
+    with tempfile.TemporaryDirectory() as root:
+        _, clone = upstream_and_clone(root, "001-demo")
+        state = os.path.join(root, "tree", STATE)
+        with open(state, "w") as fh:
+            json.dump({"001-demo": {"reviewed": git_in(clone, "rev-parse", "HEAD"),
+                                    "subject": "base"}}, fh)
+        with open(state) as fh:
+            written = fh.read()
+
+        def left():
+            with open(state) as fh:
+                return fh.read()
+
+        another_user = {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}
+        r = gate(clone, env=another_user)
+        check("where git cannot answer about a clone, the conversion stops, and the file is "
+              "left as it was", r.returncode == 1 and left() == written, r.stdout + r.stderr)
+        check("saying so, with what git said",
+              r.stderr.startswith(f"GATE ERROR in {clone}: ")
+              and f"{state} is left as it was" in r.stderr and "dubious ownership" in r.stderr,
+              r.stdout + r.stderr)
+        r = gate(clone, "--accept", env=another_user)
+        check("and --accept records nothing then either", r.returncode == 1 and left() == written,
+              r.stdout + r.stderr)
+
+    # --accept on a file not yet converted: kept beside entries by directory,
+    # the new entry could meet one of them at its URL with another commit,
+    # and both would be dropped.
+    with tempfile.TemporaryDirectory() as root:
+        upstream, clone = upstream_and_clone(root, "001-demo")
+        before = git_in(clone, "rev-parse", "HEAD")
+        commit_files(upstream, BUMP, "bump pkgrel")
+        git_in(clone, "pull", "-q")
+        with open(os.path.join(root, "tree", STATE), "w") as fh:
+            json.dump({"001-demo": {"reviewed": before, "subject": "base"}}, fh)
+        r = gate(clone, "--accept")
+        kept = state_beside(clone) or {}
+        check("--accept converts the file first, and then keeps the commit it is given",
+              "001-demo -> " in r.stdout and list(kept) == [upstream]
+              and kept[upstream].get("reviewed") == git_in(clone, "rev-parse", "HEAD"),
+              f"{r.stdout}{r.stderr}{kept}")
+
+    with tempfile.TemporaryDirectory() as root:
+        upstream, clone = upstream_and_clone(root, "001-demo")
+        with open(os.path.join(root, "tree", STATE), "w") as fh:
+            json.dump({"001-demo": {"reviewed": git_in(clone, "rev-parse", "HEAD"),
+                                    "subject": "base"}}, fh)
+        r = gate(clone, "--json")
+        check("beside --json, what the conversion did is said on stderr, leaving stdout one "
+              "document", parsed(r.stdout).get("verdict") == "pass"
+              and "001-demo -> " in r.stderr, r.stdout + r.stderr)
 
 
 def main():
@@ -326,6 +798,7 @@ def main():
             # The install= line must already exist in the old revision, so that
             # only the file content differs.
             run(["git", "init", "-q", tmp])
+            follow_a_remote(tmp)
             run(["git", "config", "user.email", "t@t"], cwd=tmp)
             run(["git", "config", "user.name", "t"], cwd=tmp)
             for n, c in {"PKGBUILD": base_for_old, "local-fix.patch": PATCH,
@@ -357,17 +830,27 @@ def main():
     # would have rebuilt a package because somebody edited .github/FUNDING.yml,
     # while leaving stale the one whose shipped script had really changed.
     print("\nthe list of files that reach makepkg:")
-    with tempfile.TemporaryDirectory() as tmp:
-        build_repo(tmp, sub(BASE, "pkgrel=1", "pkgrel=1\ninstall=demo.install"),
-                   extra_old={"demo.install": INSTALL})
-        r = run([GATE, tmp, "--list-local-sources"])
-        listed = set(r.stdout.split())
+    # Seven of the packages built here name their install file through a
+    # variable, as ${pkgname}.install or "$pkgname.install". Until 2026-12
+    # such a name was passed over, and a commit that changed the install file
+    # alone did not rebuild the package, the pipeline taking its commit time
+    # from this list. The stop for a package with nothing accepted names what
+    # the list holds to read, too.
+    for label, install in (("PKGBUILD, install file and local source", "demo.install"),
+                           ("install= as ${pkgname}.install", "${pkgname}.install"),
+                           ('install= as "$pkgname.install"', '"$pkgname.install"')):
+        with tempfile.TemporaryDirectory() as tmp:
+            build_repo(tmp, sub(BASE, "pkgrel=1", f"pkgrel=1\ninstall={install}"),
+                       extra_old={"demo.install": INSTALL})
+            r = run([GATE, tmp, "--list-local-sources"])
+            listed = set(r.stdout.split())
         checked += 1
         want = {"PKGBUILD", "local-fix.patch", "demo.install"}
         ok = listed == want
         if not ok:
-            failures.append(f"--list-local-sources: expected {sorted(want)}, got {sorted(listed)}")
-        print(f"  {'ok ' if ok else 'FAIL'} {'PKGBUILD, install file and local source':38} "
+            failures.append(f"--list-local-sources with install={install}: expected "
+                            f"{sorted(want)}, got {sorted(listed)}")
+        print(f"  {'ok ' if ok else 'FAIL'} {label:38} "
               f"{'README and the remote tarball stay out' if ok else sorted(listed)}")
 
     print("\nbenign changes (must pass):")
@@ -378,6 +861,16 @@ def main():
         case(label, False, mutate(BASE), extra_new=extra)
     for label, (old_text, new_text) in VERSION_BENIGN.items():
         case(label, False, new_text, old_text=old_text)
+
+    def check(label, ok, detail=""):
+        nonlocal checked
+        checked += 1
+        if not ok:
+            failures.append(f"{label}\n    {detail}")
+        print(f"  {'ok ' if ok else 'FAIL'} {label}")
+
+    print("\nthe commit accepted last, kept under the URL a clone pulls from:")
+    state_cases(check)
 
     print()
     if failures:

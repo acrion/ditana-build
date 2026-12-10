@@ -237,7 +237,9 @@ def make_clone(root, name, files, subdir="", remote="origin", url=None):
     package in the clone built after that commit, beside its PKGBUILD in
     subdir. The clone's branch follows remote, at url if one is given and at
     the upstream's path otherwise; a url on GitHub reaches the upstream
-    through the stand-in for ssh."""
+    through the stand-in for ssh. The commit the clone is at is accepted by
+    the review gate, as a host's .pkgbuild-review-state.json holds it for
+    every clone of its tree."""
     upstream = os.path.join(root, "remotes", name)
     os.makedirs(upstream)
     git(upstream, "init", "--quiet", "--initial-branch=master")
@@ -254,6 +256,12 @@ def make_clone(root, name, files, subdir="", remote="origin", url=None):
             served = os.path.join(root, "github", url[len(GITHUB):])
             os.makedirs(os.path.dirname(served), exist_ok=True)
             os.symlink(upstream, served)
+    # The gate stops the run at a clone whose URL has no commit accepted, so
+    # the run would stop at the first package, before any hook. Accepted once
+    # the clone follows the URL it pulls from in the run, and so that a
+    # commit upstream gains later is reviewed from here, as one a later
+    # night pulls.
+    subprocess.run([GATE, clone, "--accept"], capture_output=True, text=True, check=True)
     write(os.path.join(clone, subdir, f"{name[4:]}-1-1-any.pkg.tar.zst"), "artefact\n")
     return upstream, clone
 
@@ -362,10 +370,6 @@ def loop_case(r, root):
     git(mixed_upstream, "commit", "--quiet", "-m", "move on")
     mixed_head = git(mixed, "rev-parse", "HEAD").stdout
 
-    # The review state an earlier night leaves behind is created, so that
-    # the gate reviews the commit below rather than taking it as its
-    # starting point.
-    subprocess.run([GATE, clone], capture_output=True, text=True, check=True)
     # The commit leaves the PKGBUILD alone, which is why the package stays
     # current: only the files that reach makepkg determine its date. The
     # gate passes such a commit, and would also pass it with a pkgrel

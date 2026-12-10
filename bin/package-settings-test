@@ -41,6 +41,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 SUDOERS = os.path.normpath(os.path.join(HERE, "..", "etc", "sudoers.d", "50-ditana-build"))
 SETUP_BUILDROOT = os.path.join(HERE, "setup-buildroot")
+GATE = os.path.join(HERE, "pkgbuild-review-gate")
 
 os.environ.update(
     GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.org",
@@ -224,7 +225,9 @@ def stubs_on_path(root):
 def make_clone(root, name, artefact_time=None, subdir=""):
     """An upstream with one commit from January and its clone in root/tree,
     with a package built at artefact_time beside the PKGBUILD, or none. The
-    PKGBUILD lies in subdir of the clone, if one is given."""
+    PKGBUILD lies in subdir of the clone, if one is given. The commit the
+    clone is at is accepted by the review gate, as a host's
+    .pkgbuild-review-state.json holds it for every clone of its tree."""
     upstream = os.path.join(root, "remotes", name)
     os.makedirs(upstream)
     git(upstream, "init", "--quiet", "--initial-branch=master")
@@ -239,6 +242,11 @@ def make_clone(root, name, artefact_time=None, subdir=""):
     clone = os.path.join(root, "tree", name)
     subprocess.run(["git", "clone", "--quiet", upstream, clone],
                    capture_output=True, text=True, check=True)
+    # The gate stops the run at a clone whose URL has no commit accepted, and
+    # every run here would stop at its first package. Accepted under the URL
+    # the clone pulls from now: one whose remote a case changes afterwards
+    # has nothing accepted where it then pulls from.
+    subprocess.run([GATE, clone, "--accept"], capture_output=True, text=True, check=True)
     if artefact_time is not None:
         artefact = os.path.join(clone, subdir, f"{name[4:]}-1-1-any.pkg.tar.zst")
         write(artefact, "artefact\n")
@@ -656,14 +664,13 @@ def uncloned_case(r, root):
            "packages.tsv has no line for",
            "the old one would stop the next run, as a clone packages.tsv has no line for"
            in message, message or tail)
-    # The review gate keeps the commit it last accepted under the name of the
-    # directory, and accepts a directory it has no entry for as it stands, so
-    # a clone renamed without its entry would have everything upstream
-    # committed since the last review pass unread. The file named is asked of
-    # the gate: the one it keeps that commit in for a clone of this tree.
-    state = os.path.relpath(load_gate().default_state_path(kept), os.path.join(root, "tree"))
-    r.case("and its entry in the review gate's state, beside the clones, to rename with it",
-           f"Rename its entry in <packages>/{state} as well" in message, message or tail)
+    # The review gate keeps the commit it last accepted under the URL a clone
+    # pulls from, which renaming the clone leaves as it is. Until 2026-12 it
+    # kept it under the name of the directory, and the stop asked for the
+    # entry in its state to be renamed with the clone.
+    r.case("and nothing about the review gate's state, which a renamed clone keeps",
+           "moved to another group" in message and load_gate().STATE_BASENAME not in message,
+           message or tail)
     r.case("or, for a package meant to leave the build, packages.tsv to take its lines out of",
            "leave the build" in message and "lines out of packages.tsv" in message,
            message or tail)
@@ -707,8 +714,7 @@ def uncloned_settings_case(r, root):
            named == ["001-uncloned", "005-uncloned-tuned"], message or tail)
     # The advice is recognised by its own words, not by the words rename and
     # remove: the stop for a package without a clone speaks of renaming as
-    # well, for the clone of a package that moved to another group and for
-    # its entry in the review gate's state.
+    # well, for the clone of a package that moved to another group.
     r.case("and the one with a folder once, not again as a folder to rename or remove",
            named.count("005-uncloned-tuned") == 1 and LEFT_OVER_ADVICE not in message,
            message or tail)
@@ -899,15 +905,15 @@ def elsewhere_case(r, root):
            "given its lines in packages.tsv" in unlisted_part
            and "taken out of the tree" in unlisted_part, message or tail)
     # The old clone of a package that moved, where a new clone was made beside
-    # it after all. Taken out alone, it would leave the new clone without an
-    # entry in the review gate's state, and the gate accepts such a clone as
-    # it stands after its first pull, everything upstream committed since the
-    # last review included.
-    state = os.path.relpath(load_gate().default_state_path(repointed), os.path.join(root, "tree"))
-    r.case("unless it is the old clone of a package that moved, whose entry in the review "
-           "gate's state goes to the new directory first",
-           f"rename its entry in <packages>/{state} to the new directory before taking it out"
-           in unlisted_part, message or tail)
+    # it after all, is taken out like any other. The review gate keeps the
+    # commit it last accepted under the URL a clone pulls from, and the new
+    # clone pulls from the URL of the old one. Until 2026-12 it kept it under
+    # the name of the directory, and the stop asked for the old clone's entry
+    # to be renamed to the new directory before the old clone was taken out.
+    r.case("with nothing about the review gate's state for the old clone of a package that "
+           "moved, as a new clone of the same URL keeps it",
+           "005-unlisted" in unlisted_part and load_gate().STATE_BASENAME not in unlisted_part,
+           message or tail)
     r.case("before any clone was pulled", git(repointed, "rev-parse", "HEAD").stdout == head)
     r.case("or anything built", not os.listdir(os.path.join(root, "builds")),
            os.listdir(os.path.join(root, "builds")))
@@ -930,20 +936,26 @@ def elsewhere_case(r, root):
 
 def unfollowed_case(r, root):
     """One run over a tree with two clones git pull cannot update: one whose
-    HEAD is detached, and one whose branch follows no remote.
+    HEAD is detached, and one whose branch follows no remote. Beside them, a
+    package directory that is no repository at all.
 
     git pull fetches in both all the same, from origin, but then refuses to
     merge, so neither is updated from anywhere, let alone from elsewhere, and
     the stop for a clone that pulls from elsewhere would tell them to follow
     another remote. It passes them over, and clone-preflight, which comes
     after it, names them, each with why git pull cannot update it. Its advice
-    speaks of a detached HEAD, not of a branch without an upstream."""
+    speaks of a detached HEAD, not of a branch without an upstream.
+
+    About the directory, git cannot answer at all, and that stop passes it
+    over as well, rather than ending the run as a failure of its own:
+    clone-preflight names it as one it could not check."""
     print("\na run over a tree with clones git pull cannot update:")
     _, detached = make_clone(root, "001-detached", artefact_time=MARCH)
     git(detached, "checkout", "--quiet", "--detach")
     _, untracked = make_clone(root, "002-untracked", artefact_time=MARCH)
     git(untracked, "branch", "--unset-upstream")
-    manifest = packages_tsv(root, ("001-detached", "002-untracked"))
+    os.makedirs(os.path.join(root, "tree", "003-unrepo"))
+    manifest = packages_tsv(root, ("001-detached", "002-untracked", "003-unrepo"))
 
     code, record, tail = run_pipeline(root, manifest=manifest)
     message = record.get("message", "")
@@ -953,6 +965,8 @@ def unfollowed_case(r, root):
            and "001-detached: HEAD is detached" in message
            and "002-untracked: the branch master has no upstream" in message,
            message or tail)
+    r.case("and the directory that is no repository",
+           "003-unrepo: not a git repository" in message, message or tail)
 
 
 def moved_case(r, root):
@@ -962,12 +976,14 @@ def moved_case(r, root):
     From the side of packages.tsv the package has no clone, and from the side
     of the tree its old clone has no line: one package, seen both ways. It is
     named once, under its new directory, where the advice is to rename the old
-    clone along with its entry in the review gate's state. Named for its old
-    clone as well, as one packages.tsv has no line for, it would be given the
-    advice to take that clone out of the tree or to give it lines of its
-    own."""
+    clone. Named for its old clone as well, as one packages.tsv has no line
+    for, it would be given the advice to take that clone out of the tree or to
+    give it lines of its own.
+
+    Renamed as advised, and nothing else done, the clone goes through the
+    next run."""
     print("\na run over a tree whose clone of a package that moved is under its old directory:")
-    upstream, _ = make_clone(root, "001-moved", artefact_time=MARCH)
+    upstream, moved = make_clone(root, "001-moved", artefact_time=MARCH)
     # Its line moved with it, remote and URL unchanged.
     manifest = os.path.join(root, "packages.tsv")
     write(manifest, f"002-moved\torigin\t{upstream}\n")
@@ -978,6 +994,19 @@ def moved_case(r, root):
 
     r.case("stops naming the package under its new directory, and its old clone nowhere",
            code == 1 and named == ["002-moved"], message or tail)
+
+    # The review gate keeps the commit it last accepted under the URL the
+    # clone pulls from, which the rename leaves as it is. Kept under the name
+    # of the directory, as until 2026-12, it would be missing for the renamed
+    # clone, and the gate would stop the run there.
+    os.rename(moved, os.path.join(root, "tree", "002-moved"))
+    shutil.rmtree(os.path.join(root, "tree", "build-runs"))
+    code, record, tail = run_pipeline(root, manifest=manifest)
+    status = {p["name"]: p["status"] for p in record.get("packages", [])}
+    r.case("and renamed as it advises, the clone goes on through the review gate, which "
+           "finds what it accepted under the URL the clone pulls from",
+           code == 0 and status.get("002-moved") == "current",
+           f"exit {code}\n{record.get('message') or tail}")
 
 
 def repository_case(r, root):

@@ -5,6 +5,8 @@ import contextlib
 import datetime
 import getpass
 import glob
+import importlib.machinery
+import importlib.util
 import io
 import json
 import os
@@ -390,8 +392,10 @@ def gate_stops_besides(pkg_root):
     Read-only on purpose: this asks the gate about working trees as they
     already are and pulls nothing. A package this run has not reached tonight
     is therefore reported only if an earlier run had already pulled it -- which
-    is exactly the accumulation case. Anything else would mean fetching from
-    every remote just to write a better message.
+    is exactly the accumulation case -- or if the gate has accepted nothing yet
+    for the URL it pulls from, as on a new build host that lacks the gate's
+    state. Anything else would mean fetching from every remote just to write a
+    better message.
     """
     if not os.path.exists(REVIEW_GATE):
         return []
@@ -918,12 +922,6 @@ def run_reporting_output(command, cwd, what, env=None):
         raise RunAborted(f"{what}:\n" + "".join(lines).strip())
 
 
-# Where the review gate keeps the commit it last accepted for each package
-# directory: beside them, in the package tree (default_state_path() in
-# pkgbuild-review-gate).
-REVIEW_STATE = ".pkgbuild-review-state.json"
-
-
 def check_package_clones(tree="."):
     """Stop the run for a package that packages.tsv lists and the tree has no clone of.
 
@@ -940,19 +938,14 @@ def check_package_clones(tree="."):
     package that moved to another group, and is listed under its new directory
     while its clone is still under the old one, has that clone renamed: beside
     a new one, the old one would stop the next run, as a clone packages.tsv
-    has no line for (check_clone_remotes()). Its entry in the review gate's
-    state is renamed with it. The gate keeps the commit it last accepted under
-    the name of the directory, and accepts a directory it has no entry for as
-    it stands, so a clone renamed without its entry would have everything
-    upstream committed since the last review pass unread. A package that is
-    meant to leave the build leaves packages.tsv as well, and packages.d/ if
-    it has a folder there, once ditana-config no longer names it.
+    has no line for (check_clone_remotes()). A package that is meant to leave
+    the build leaves packages.tsv as well, and packages.d/ if it has a folder
+    there, once ditana-config no longer names it.
     """
     tree = os.path.abspath(tree)
     present = {os.path.basename(d) for d in sorted_subdirs(tree)}
     missing = sorted(name for name in package_remotes() if name not in present)
     if missing:
-        review_state = os.path.join(tree, REVIEW_STATE)
         raise RunAborted(
             f"Packages that {MANIFEST} lists but {tree} has no clone of:"
             + "".join(f"\n  {name}" for name in missing) + "\n"
@@ -962,50 +955,36 @@ def check_package_clones(tree="."):
             f"is missing. If a package moved to another group, rename its old "
             f"clone instead of creating a new one: the old one would stop the "
             f"next run, as a clone packages.tsv has no line for. "
-            f"Rename its entry in {review_state} as well: the review gate "
-            f"accepts a clone it has no entry for as it stands after the next "
-            f"pull, so everything upstream committed since the last review "
-            f"would pass unread. "
             f"If a package is meant to leave the build, take it out once "
             f"ditana-config no longer names it: its lines out of packages.tsv, "
             f"and its folder out of packages.d if it has one.")
 
 
-def followed_remote(clone):
-    """The remote git pull fetches from in this clone, as (name, URL), or None.
+def review_gate():
+    """pkgbuild-review-gate, loaded as a module.
 
-    That is the remote the checked-out branch follows, branch.<name>.remote,
-    with the URL git fetches it from: the first one the remote has, as
-    url.<base>.insteadOf in git's configuration rewrites it -- the URL git
-    remote -v shows, which is not always the one the remote holds. A branch
-    may also follow a URL directly, or ".", another branch of the clone
-    itself; neither is a remote packages.tsv can list.
-
-    None for a clone whose HEAD is detached, or whose branch follows nothing.
-    git pull fetches there all the same, from origin or from the only remote
-    the clone has, and then refuses to merge: with HEAD detached there is no
-    branch to update, and without an upstream nothing says what to merge.
+    For its followed_remote(), the remote git pull fetches from in a clone,
+    as (name, URL). The gate keeps the commit it last accepted under that
+    URL, and check_clone_remotes() compares the same remote with
+    packages.tsv: asking the one function, the two cannot come to differ
+    about which remote that is.
     """
-    def answer(*args):
-        result = subprocess.run(["git", "-C", clone, *args], capture_output=True, text=True)
-        return result.stdout.strip() if result.returncode == 0 else ""
-
-    head = answer("symbolic-ref", "--quiet", "HEAD")
-    if not head.startswith("refs/heads/"):
-        return None
-    name = answer("config", "--get", f"branch.{head[len('refs/heads/'):]}.remote")
-    if not name:
-        return None
-    return name, answer("ls-remote", "--get-url", name)
+    if not os.path.exists(REVIEW_GATE):
+        raise RunAborted(f"{REVIEW_GATE} is missing")
+    loader = importlib.machinery.SourceFileLoader("pkgbuild_review_gate", REVIEW_GATE)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
 
 
 def held_url(clone, remote):
     """The URL the remote holds in this clone, before url.<base>.insteadOf rewrites it.
 
     The first of its URLs, or the name itself for a branch that follows a URL
-    directly. Where it differs from the URL followed_remote() gives, a rule
-    in git's configuration rewrites it, and git remote set-url changes the
-    URL the remote holds, not what the rule makes of it.
+    directly. Where it differs from the URL followed_remote() of the review
+    gate gives, a rule in git's configuration rewrites it, and git remote
+    set-url changes the URL the remote holds, not what the rule makes of it.
     """
     result = subprocess.run(["git", "-C", clone, "config", "--get-all", f"remote.{remote}.url"],
                             capture_output=True, text=True)
@@ -1059,7 +1038,8 @@ def check_clone_remotes(tree="."):
     The remote the branch follows has to be, by name and URL, one of the
     lines packages.tsv has for the clone. Its other remotes do not matter,
     since the pipeline never fetches them. The URL is the one git fetches
-    from (followed_remote()), so a clone whose URL git's configuration
+    from (followed_remote() of the review gate, which keeps the commit it
+    last accepted under that URL), so a clone whose URL git's configuration
     rewrites to another place pulls from elsewhere as well. Its line then
     gives the URL the remote holds beside it (held_url()), and the advice is
     to take the rule out, since git remote set-url changes no more than that
@@ -1071,7 +1051,9 @@ def check_clone_remotes(tree="."):
     passed over. git pull fetches there all the same, but then refuses to
     merge, so nothing is built from what it fetches, and clone-preflight,
     which comes before the loop, names the clone, and why git pull cannot
-    update it.
+    update it. So is a directory git cannot answer about at all, one that is
+    no repository (GitFailed of the review gate): clone-preflight names it as
+    one it could not check.
 
     It runs after check_package_clones(). A package that moved to another
     group is then named once, under its new directory and with the advice to
@@ -1087,6 +1069,7 @@ def check_clone_remotes(tree="."):
 
     tree = os.path.abspath(tree)
     listed = package_lines()
+    gate = review_gate()
     elsewhere, unlisted = [], []
     rewritten = False
     for clone in sorted_subdirs(tree):
@@ -1094,7 +1077,10 @@ def check_clone_remotes(tree="."):
         if name not in listed:
             unlisted.append(name)
             continue
-        followed = followed_remote(clone)
+        try:
+            followed = gate.followed_remote(clone)
+        except gate.GitFailed:
+            continue
         if followed is not None and followed not in listed[name]:
             held = held_url(clone, followed[0])
             source = ""
@@ -1127,20 +1113,13 @@ def check_clone_remotes(tree="."):
             f"packages.tsv instead. Other remotes of a clone do not matter: the "
             f"pipeline never fetches them.")
     if unlisted:
-        review_state = os.path.join(tree, REVIEW_STATE)
         found.append(
             f"Clones in {tree} that {MANIFEST} has no line for:"
             + "".join(f"\n  {name}" for name in unlisted) + "\n"
             f"The loop builds and stages every package directory it finds in "
             f"the tree, whether packages.tsv lists it or not. A clone that "
             f"belongs in the build is given its lines in packages.tsv, and any "
-            f"other is taken out of the tree. If it is the old clone of a "
-            f"package that moved to another group, and a new clone of it is "
-            f"there already, rename its entry in {review_state} to the new "
-            f"directory before taking it out: the review gate accepts a clone "
-            f"it has no entry for as it stands after the next pull, so "
-            f"everything upstream committed since the last review would pass "
-            f"unread.")
+            f"other is taken out of the tree.")
     if found:
         raise RunAborted(without_credentials("\n\n".join(found)))
 

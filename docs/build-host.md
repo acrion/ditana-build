@@ -2,7 +2,7 @@
 
 What is required to set up a Ditana build host from a fresh installation, in the sequence it must occur. `README.md` describes what this pipeline accomplishes and the rationale behind it; this page serves as the recipe.
 
-Read it once prior to beginning. Several of the steps below cannot be done afterwards without repeating work, and one of them cannot be detected as missing at all.
+Read it once prior to beginning. Several of the steps below cannot be done afterwards without repeating work, and without one of them every run stops at its first package.
 
 ## What the host ends up holding
 
@@ -34,7 +34,7 @@ Run `setup-package-clones` again on every build host each time `packages.tsv` ga
 
 Whatever changes in `packages.tsv` about the remote an existing clone follows – its name, its URL, or its line taken out in favour of another – is carried into the clone by hand, on every build host, since `setup-package-clones` changes neither the fetch URL of a remote a clone already has nor the remote its branch follows: until the remote the clone's branch follows is, by name and URL, one of the lines `packages.tsv` has for it, every run stops before the first package and names the clone. The same section of `README.md` says how it is settled.
 
-## The seed, and the one file nobody notices is missing
+## The seed, and the one file no run gets past without
 
 Copy from a host that already has them:
 
@@ -44,7 +44,7 @@ Copy from a host that already has them:
 
 The first two are a matter of time: without them the initial run rebuilds every package in `packages.tsv` and takes days.
 
-The third point hinges on trust, and it is the sole item on this page that fails silently. That file records, per package, the last upstream commit a person reviewed. When it is absent, the review gate takes the current `HEAD` as the starting point and records it as reviewed – which is correct on the host that has been shipping that commit, and wrong on a new one, where clones are freshly pulled from upstream. Everything upstream changed since the last review is then considered accepted, and no run emits any unusual reports. Copy the file, or review every package by hand.
+The third point hinges on trust. That file records the last upstream commit a person reviewed, for the URL each clone pulls from rather than for its directory, so it holds for the fresh clones of a new host as it does for those of the host it comes from. When it has no commit for a clone's URL, the review gate stops at that package instead of taking the current `HEAD` as reviewed: on a new host the clones are freshly pulled from upstream, and everything upstream changed since the last review would pass unread. Without the file, every run therefore stops at its first package and names every other one as waiting for the same decision. Copy the file, or read by hand everything that goes into each package's build and accept it with `pkgbuild-review-gate <clone> --new <commit> --accept`, naming the commit that was read, as the stop does: without `--new`, `--accept` records the commit checked out when it is typed, and a run in between may have pulled past the one that was read. The stop names the PKGBUILD, its local sources and the `install=` file set outside any function, each with the command that shows it. The gate does not see an install file set inside a package function, so the stop says that the PKGBUILD may name one, to be read as well. A file copied from a host where no gate keeping commits by URL has read it yet still keeps each commit under the name of the package directory. The gate converts it the first time it reads it, going by the clones made above, and drops an entry whose clone is not there, whose clone pulls from no remote, or that disagrees with another entry about the commit for the same URL. Where git cannot answer about a clone at all, as for a gate run by another user than the one owning the clones, it leaves the file as it was and says so.
 
 ## The chroot
 
