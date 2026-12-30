@@ -64,11 +64,9 @@
 001-system76-power	origin	https://aur.archlinux.org/system76-power.git
 001-timeshift-autosnap	origin	https://aur.archlinux.org/timeshift-autosnap.git
 001-ttf-twemoji	origin	https://aur.archlinux.org/ttf-twemoji.git
-001-wayfire-plugins-extra	origin	https://aur.archlinux.org/wayfire-plugins-extra.git
 001-wayland-display-info	origin	https://aur.archlinux.org/wayland-display-info.git
 001-wdisplays-persistent	origin	https://aur.archlinux.org/wdisplays-persistent.git
 001-wdisplays-persistent	upstream	https://aur.archlinux.org/wdisplays.git
-001-wf-msg-git	origin	https://aur.archlinux.org/wf-msg-git.git
 001-xdg-terminal-exec-git	origin	https://aur.archlinux.org/xdg-terminal-exec-git.git
 001-xfce-display-config-observer	origin	git@github.com:acrion/xfce-display-config-observer.git
 001-xfce-wallpaper-overlay	origin	git@github.com:acrion/xfce-wallpaper-overlay.git

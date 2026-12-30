@@ -64,7 +64,7 @@ Include = /etc/pacman.d/mirrorlist
 #
 # This is the only Ditana repository the chroot can see, and it is how the
 # build order encoded in the numeric directory prefixes is realised:
-# 001-wf-msg-git resolves 001-wayfire-plugins-extra from here, 002-* resolves
+# 002-zfsbootmenu resolves 002-zfs-dkms from here, 002-* resolves
 # 001-*, and so on. The pipeline empties the directory at the start of a run
 # and stages every package into it as it goes -- including the ones that did
 # not need rebuilding, which are dependencies just the same.

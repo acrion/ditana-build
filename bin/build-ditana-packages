@@ -696,8 +696,8 @@ def add_to_local_repo(zst_files, sign=True):
 
     Every package goes in here, not only the rebuilt ones. The numeric prefixes
     of the package directories are a build order, and the dependencies they
-    encode are not confined to the group boundaries: 001-wf-msg-git needs
-    001-wayfire-plugins-extra, 002-wayland-font-dpi needs
+    encode are not confined to the group boundaries: 002-zfsbootmenu needs
+    002-zfs-dkms, 002-wayland-font-dpi needs
     001-wayland-display-info. The staging repository is the only Ditana
     repository the chroot can see, so a package that is merely current still
     has to be offered from here -- otherwise everything downstream of it fails
@@ -1705,7 +1705,7 @@ def sorted_subdirs(top):
     The three-digit prefix is not decoration: it is the order in which the
     packages have to be built, because a package in one group is a dependency
     of packages in the groups after it, and within a group the alphabetical
-    order does the same job (001-wayfire-plugins-extra before 001-wf-msg-git).
+    order does the same job (002-zfs-dkms before 002-zfsbootmenu).
 
     Requiring the prefix rather than taking every directory keeps anything else
     in the tree -- this pipeline's own build-runs/, a scratch clone, a
