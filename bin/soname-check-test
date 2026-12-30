@@ -1,0 +1,1028 @@
+#!/usr/bin/env python
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Controls for soname-check, against packages and repositories built here.
+
+The doctests in soname-check cover the decision. What is built here is the
+rest: ELF files written byte by byte, and read back by readelf as well, so
+that the check and binutils are seen to agree about them; package archives
+holding them, with what the check and repo-add read of one; Arch's core,
+extra and multilib and Ditana's production, made by repo-add and reached by
+pacman through file:// mirrorlists, as the check reaches the real ones. And
+runs of the pipeline over a package tree, for what a stop, a notice and a
+check that cannot be carried out do to the run, to its record and to what it
+reports, and for what a run that stops before the check says of the last one.
+
+Run:  ./soname-check-test
+"""
+
+import collections
+import contextlib
+import datetime
+import glob
+import importlib.machinery
+import importlib.util
+import io
+import itertools
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CHECK = os.path.join(HERE, "soname-check")
+GATE = os.path.join(HERE, "pkgbuild-review-gate")
+
+os.environ.update(
+    GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.org",
+    GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.org",
+    GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null",
+)
+# The commit each clone starts from. An artefact written now is newer, so its
+# package is current and the run stages it without building anything.
+IN_JANUARY = {"GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+              "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"}
+
+EM_386, EM_X86_64, EM_AARCH64 = 3, 62, 183
+
+
+def load(path, name):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def write(path, data, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb" if isinstance(data, bytes) else "w") as fh:
+        fh.write(data)
+    os.chmod(path, mode)
+
+
+class Report:
+    def __init__(self):
+        self.checked = 0
+        self.failures = []
+
+    def case(self, label, condition, detail=""):
+        self.checked += 1
+        if condition:
+            print(f"  ok   {label}")
+        else:
+            print(f"  FAIL {label}{': ' + str(detail) if detail else ''}")
+            self.failures.append(label)
+
+
+def elf_image(needed, machine=EM_X86_64, bits=64, dynamic=True, runpath=None, rpath=None):
+    """An ELF shared object, little-endian, that needs the libraries in needed.
+
+    Laid out as a linker lays one out: a first loaded segment holding the
+    headers, and a second one holding the dynamic section and the string
+    table, loaded 0x200000 above where it lies in the file. DT_STRTAB is an
+    address, then, and reading the names back means mapping it to an offset
+    through the segment, as a loader does. dynamic=False leaves the second
+    segment out, as a static program has none. runpath and rpath, where
+    given, go into the dynamic section as DT_RUNPATH and DT_RPATH, which
+    name their search paths by an offset into the string table, as DT_NEEDED
+    names a library.
+    """
+    page, shift = 0x1000, 0x200000
+    tags = [(1, name) for name in needed]
+    tags += [(tag, path) for tag, path in ((29, runpath), (15, rpath)) if path is not None]
+    strtab, offsets = b"\0", []
+    for _, name in tags:
+        offsets.append(len(strtab))
+        strtab += name.encode() + b"\0"
+    if bits == 64:
+        ehsize, phentsize, shentsize, entry, program = 64, 56, 64, "<qQ", "<IIQQQQQQ"
+    else:
+        ehsize, phentsize, shentsize, entry, program = 52, 32, 40, "<iI", "<8I"
+    count = len(tags) + 3                                    # STRTAB, STRSZ, NULL
+    strtab_address = page + shift + count * struct.calcsize(entry)
+    dyn = b"".join(struct.pack(entry, tag, value) for tag, value in
+                   [(tag, o) for (tag, _), o in zip(tags, offsets)]
+                   + [(5, strtab_address), (10, len(strtab)), (0, 0)])
+    second = dyn + strtab
+
+    def segment(kind, offset, size, flags):
+        address = offset + (shift if offset else 0)
+        if bits == 64:
+            return struct.pack(program, kind, flags, offset, address, address, size, size, page)
+        return struct.pack(program, kind, offset, address, address, size, size, flags, page)
+
+    headers = [segment(1, 0, page, 5)]
+    if dynamic:
+        headers += [segment(1, page, len(second), 6), segment(2, page, len(dyn), 6)]
+    ident = b"\x7fELF" + bytes([2 if bits == 64 else 1, 1, 1, 0]) + bytes(8)
+    layout = "<HHIQQQIHHHHHH" if bits == 64 else "<HHIIIIIHHHHHH"
+    header = ident + struct.pack(layout, 3, machine, 1, 0, ehsize, 0, 0, ehsize,
+                                 phentsize, len(headers), shentsize, 0, 0)
+    image = bytearray(page + (len(second) if dynamic else 0))
+    image[:len(header)] = header
+    image[ehsize:ehsize + len(headers) * phentsize] = b"".join(headers)
+    if dynamic:
+        image[page:] = second
+    return bytes(image)
+
+
+def make_package(directory, name, version, members, base=None):
+    """A package archive with what the check and repo-add read of one: zstd,
+    a .PKGINFO, and the files. makepkg writes a .BUILDINFO and a .MTREE ahead
+    of the .PKGINFO, which neither reads.
+
+    members maps a path to its content, bytes for a file and "-> target" for
+    a symbolic link. The directories above each path are written as well, as
+    makepkg writes them, so that the file lists repo-add makes list them too.
+    base is the pkgbase of a package built beside others from one PKGBUILD,
+    and the name of the package by default, as makepkg writes it.
+    """
+    path = os.path.join(directory, f"{name}-{version}-x86_64.pkg.tar.zst")
+    os.makedirs(directory, exist_ok=True)
+    with tarfile.open(path, "w:zst") as archive:
+        def add(info, data=b""):
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+        pkginfo = (f"pkgname = {name}\npkgbase = {base or name}\npkgver = {version}\n"
+                   f"pkgdesc = {name}\narch = x86_64\nsize = 1\n").encode()
+        add(tarfile.TarInfo(".PKGINFO"), pkginfo)
+        directories = sorted({os.path.dirname(p)[:i] for p in members
+                              for i, c in enumerate(os.path.dirname(p) + "/") if c == "/" and i})
+        for d in directories:
+            info = tarfile.TarInfo(d)
+            info.type, info.mode = tarfile.DIRTYPE, 0o755
+            add(info)
+        for member, content in members.items():
+            info = tarfile.TarInfo(member)
+            if isinstance(content, str):
+                info.type, info.linkname = tarfile.SYMTYPE, content[len("-> "):]
+                add(info)
+            else:
+                info.mode = 0o755
+                add(info, content)
+    return path
+
+
+def make_repository(directory, name, packages):
+    """A pacman repository called name in directory, holding copies of packages,
+    with the file lists pacman -Fy fetches. An empty one is written directly,
+    since repo-add needs a package to make a database."""
+    os.makedirs(directory, exist_ok=True)
+    copies = []
+    for package in packages:
+        copies.append(os.path.join(directory, os.path.basename(package)))
+        shutil.copy(package, copies[-1])
+    if copies:
+        subprocess.run(["repo-add", "-q", os.path.join(directory, f"{name}.db.tar.gz"), *copies],
+                       check=True, capture_output=True)
+        return
+    for kind in ("db", "files"):
+        with tarfile.open(os.path.join(directory, f"{name}.{kind}.tar.gz"), "w:gz"):
+            pass
+        os.symlink(f"{name}.{kind}.tar.gz", os.path.join(directory, f"{name}.{kind}"))
+
+
+class World:
+    """Arch's repositories, production, the exemptions and the release of one case.
+
+    Every case gets a directory of its own, and the check reads all of it
+    through mirrorlists, as it reads the real repositories.
+    """
+    counter = itertools.count()
+
+    def __init__(self, root, arch_extra=(), production=(), exemptions=""):
+        self.root = os.path.join(root, f"case-{next(self.counter)}")
+        made = os.path.join(self.root, "made")
+        glibc = make_package(made, "glibc", "2.42-1", {
+            "usr/lib/libc.so.6": elf_image([]),
+            "usr/lib32/libc.so.6": elf_image([], machine=EM_386, bits=32)})
+        display_info = make_package(made, "libdisplay-info", "0.4.0-1", {
+            "usr/lib/libdisplay-info.so.0.4.0": elf_image(["libc.so.6"]),
+            "usr/lib/libdisplay-info.so.4": "-> libdisplay-info.so.0.4.0"})
+        # A library of its own that an Arch package keeps in a directory below
+        # /usr/lib, where the loader looks only for a file whose RUNPATH names
+        # that directory, and a file named like a library that lies outside it.
+        bundler = make_package(made, "bundler", "1-1", {
+            "usr/lib/bundler/libbundled.so.1": elf_image(["libc.so.6"]),
+            "usr/share/doc/bundler/libelsewhere.so.1": b"not a library at all"})
+        thirty_two = make_package(made, "lib32-thirtytwo", "1-1", {
+            "usr/lib32/libthirtytwo.so.1": elf_image(["libc.so.6"], machine=EM_386, bits=32)})
+        arch = os.path.join(self.root, "arch")
+        make_repository(os.path.join(arch, "core", "os", "x86_64"), "core", [glibc])
+        make_repository(os.path.join(arch, "extra", "os", "x86_64"), "extra",
+                        [display_info, bundler, *arch_extra])
+        make_repository(os.path.join(arch, "multilib", "os", "x86_64"), "multilib", [thirty_two])
+        make_repository(os.path.join(self.root, "production", "ditana", "x86_64"), "ditana",
+                        list(production))
+        self.mirrorlist = os.path.join(self.root, "mirrorlist")
+        write(self.mirrorlist, f"Server = file://{arch}/$repo/os/$arch\n")
+        self.production_mirrorlist = os.path.join(self.root, "ditana-mirrorlist")
+        write(self.production_mirrorlist,
+              f"Server = file://{self.root}/production/$repo/$arch\n")
+        self.exemptions = os.path.join(self.root, "unshipped-libraries.tsv")
+        write(self.exemptions, "# package<TAB>library<TAB>reason\n" + exemptions)
+
+    def package(self, name, version, members, base=None):
+        return make_package(os.path.join(self.root, "release"), name, version, members, base)
+
+    def released_as_is(self, archive):
+        """archive, byte for byte, as a package of the release: one that was
+        not built again since it reached production."""
+        os.makedirs(os.path.join(self.root, "release"), exist_ok=True)
+        return shutil.copy(archive, os.path.join(self.root, "release"))
+
+    def check(self, module, packages):
+        """The Result, or the exception that was raised instead: a check that
+        raises what it should have turned into a CheckFailed is a failed
+        case, not the end of the suite."""
+        try:
+            return module.check(packages, self.exemptions, self.mirrorlist,
+                                self.production_mirrorlist)
+        except Exception as e:
+            return e
+
+    def run(self, packages, **paths):
+        """soname-check as a command, as it is run by hand."""
+        args = dict(exemptions=self.exemptions, mirrorlist=self.mirrorlist,
+                    production_mirrorlist=self.production_mirrorlist) | paths
+        return subprocess.run(
+            [CHECK, "--exemptions", args["exemptions"], "--mirrorlist", args["mirrorlist"],
+             "--production-mirrorlist", args["production_mirrorlist"], *packages],
+            capture_output=True, text=True)
+
+
+def cases(result):
+    """What a Result holds, as (case, package, library) per finding."""
+    if not hasattr(result, "stops"):
+        return {"failed": str(result)}
+    return {kind: [(f.case, f.package, f.library) for f in getattr(result, kind)]
+            for kind in ("stops", "notices", "excepted")}
+
+
+def elf_cases(r, module, root):
+    """What the check reads out of an ELF file, beside what readelf reads."""
+    print("ELF files:")
+    readelf = shutil.which("readelf")
+
+    def by_readelf(image):
+        """NEEDED, RUNPATH and RPATH, as readelf reads them."""
+        path = os.path.join(root, "probe.so")
+        write(path, image)
+        out = subprocess.run([readelf, "-d", path], capture_output=True, text=True).stdout
+        found = {kind: [line.split("[", 1)[1].rstrip("]") for line in out.splitlines()
+                        if f"({kind})" in line] for kind in ("NEEDED", "RUNPATH", "RPATH")}
+        return (found["NEEDED"], *(paths[0] if paths else None
+                                   for paths in (found["RUNPATH"], found["RPATH"])))
+
+    def read(image):
+        """What the check reads, or what it raised: a reader that refuses
+        what it should read is a failed case, not the end of the suite."""
+        try:
+            return module.read_elf(image)
+        except module.Unreadable as e:
+            return f"Unreadable: {e}"
+
+    for bits, machine in ((64, EM_X86_64), (32, EM_386)):
+        image = elf_image(["libc.so.6", "libdisplay-info.so.3"], machine=machine, bits=bits,
+                          runpath="$ORIGIN/../lib/app:/opt/app/lib", rpath="$ORIGIN")
+        found = read(image)
+        elf = isinstance(found, module.Elf)
+        r.case(f"the libraries a {bits}-bit file needs are read, in its order",
+               elf and found.needed == ["libc.so.6", "libdisplay-info.so.3"], found)
+        # Where the loader looks for them depends on these, and on whether
+        # the file is a 32-bit one.
+        r.case("and so are its RUNPATH, its RPATH and its class",
+               elf and (found.runpath, found.rpath, found.is_64)
+               == ("$ORIGIN/../lib/app:/opt/app/lib", "$ORIGIN", bits == 64), found)
+        # The image is written here, by the same hands as the reader. What
+        # binutils reads out of it shows that it is an ELF file as others see
+        # one, and not merely one the check agrees with.
+        if readelf:
+            seen = by_readelf(image)
+            r.case("and readelf reads the same out of it",
+                   elf and seen == (found.needed, found.runpath, found.rpath), seen)
+        else:
+            print("  skip readelf (binutils) is not installed, so nothing reads the image besides the check")
+
+    # Firmware for a GPU's own processor ships as ELF files, and so may code
+    # for another machine. No loader here reads them, and what they need is
+    # no library of this system.
+    found = read(elf_image(["libfirmware.so.1"], machine=EM_AARCH64))
+    r.case("a file for another processor is passed over", found is None, found)
+    found = read(elf_image([], dynamic=False))
+    r.case("a static program needs nothing",
+           isinstance(found, module.Elf) and found.needed == [], found)
+
+
+def check_cases(r, module, root):
+    """What the check makes of a release, against Arch and production."""
+    print("\nwhat is shipped:")
+    world = World(root)
+    # Two libraries reached through the RUNPATH: one the package keeps in a
+    # directory of its own, named by $ORIGIN, and one an Arch package keeps
+    # in one, named as it is.
+    app = world.package("app", "1.0-1", {
+        "usr/bin/app": elf_image(["libc.so.6", "libdisplay-info.so.4", "libprivate.so.0",
+                                  "libsibling.so.2", "libbundled.so.1"],
+                                 runpath="$ORIGIN/../lib/app:/usr/lib/bundler"),
+        "usr/lib/app/libprivate.so.0": elf_image(["libc.so.6"]),
+        "usr/share/app/README": b"nothing to load"})
+    # And one reached through an RPATH, which the loader reads for a file
+    # that has no RUNPATH, with $ORIGIN written in braces.
+    old_style = world.package("old-style", "1-1", {
+        "usr/lib/old-style/run": elf_image(["libold.so.1"], rpath="${ORIGIN}/lib"),
+        "usr/lib/old-style/lib/libold.so.1": elf_image(["libc.so.6"])})
+    sibling = world.package("sibling", "2.0-1", {
+        "usr/lib/libsibling.so.2.0.0": elf_image(["libc.so.6"]),
+        "usr/lib/libsibling.so.2": "-> libsibling.so.2.0.0"})
+    old32 = world.package("old32", "1-1", {
+        "usr/lib32/old32/run": elf_image(["libc.so.6", "libthirtytwo.so.1"], machine=EM_386, bits=32)})
+    firmware = world.package("firmware", "1-1", {
+        "usr/lib/firmware/x/fw.bin": elf_image(["libfirmware.so.1"], machine=EM_AARCH64)})
+    release = [app, old_style, sibling, old32, firmware]
+    result = world.check(module, release)
+    # Directly in /usr/lib, from another package of the release under a link
+    # or from core or extra; directly in /usr/lib32 from core or multilib for
+    # a 32-bit file; in a directory the RUNPATH or the RPATH of the file names:
+    # all of it is where the loader finds it.
+    r.case("a release whose every library ships passes, though none of it is in production",
+           cases(result) == {"stops": [], "notices": [], "excepted": []}, cases(result))
+    ran = world.run(release)
+    r.case("and the command says so, with exit 0",
+           ran.returncode == 0 and "Every library the packages need is shipped" in ran.stdout,
+           f"exit {ran.returncode}\n{ran.stdout}{ran.stderr}")
+
+    print("\na library where the loader does not look for it:")
+    world = World(root)
+    # The case of libicuuc.so.76, which Arch keeps only in directories of
+    # nsight-compute's and nsight-systems' own: the system has ICU 78, and a
+    # program that needs .76 does not start, though a file of that name is
+    # there.
+    tool = world.package("tool", "2.0-1", {"usr/bin/tool": elf_image(["libbundled.so.1"])})
+    # A library of the package's own, beside its program, for a program whose
+    # RUNPATH does not name the directory it lies in.
+    lost = world.package("lost", "1-1", {
+        "usr/bin/lost": elf_image(["libprivate.so.0"], runpath="$ORIGIN/../lib/elsewhere"),
+        "usr/lib/lost/libprivate.so.0": elf_image(["libc.so.6"])})
+    result = world.check(module, [tool, lost])
+    r.case("a file of that name in a directory the file needing it does not name is not shipped, "
+           "in Arch or in the release",
+           cases(result).get("stops") == [("new", "lost", "libprivate.so.0"),
+                                          ("new", "tool", "libbundled.so.1")], cases(result))
+    # The 64-bit loader does not look in /usr/lib32, nor the 32-bit one in
+    # /usr/lib: a library of the other class would not load if it did.
+    classes = world.package("classes", "1-1", {
+        "usr/bin/sixty-four": elf_image(["libthirtytwo.so.1"]),
+        "usr/lib32/classes/thirty-two": elf_image(["libdisplay-info.so.4"], machine=EM_386, bits=32)})
+    result = world.check(module, [classes])
+    r.case("nor is one only in the directory of the other class",
+           cases(result).get("stops") == [("new", "classes", "libdisplay-info.so.4"),
+                                          ("new", "classes", "libthirtytwo.so.1")], cases(result))
+    # The loader reads an RPATH only where a file has no RUNPATH.
+    both = world.package("both", "1-1", {
+        "usr/bin/both": elf_image(["libboth.so.1"], runpath="/opt/elsewhere",
+                                  rpath="$ORIGIN/../lib/both"),
+        "usr/lib/both/libboth.so.1": elf_image(["libc.so.6"])})
+    result = world.check(module, [both])
+    r.case("nor one in a directory an RPATH names beside a RUNPATH",
+           cases(result).get("stops") == [("new", "both", "libboth.so.1")], cases(result))
+
+    print("\na package that is new:")
+    world = World(root)
+    # Arch has a file of that name, but under /usr/share, where no loader looks.
+    new = world.package("new-thing", "1-1", {"usr/bin/new-thing": elf_image(["libelsewhere.so.1"])})
+    result = world.check(module, [new])
+    r.case("needing a library nothing ships where the loader looks stops the release",
+           cases(result).get("stops") == [("new", "new-thing", "libelsewhere.so.1")], cases(result))
+    ran = world.run([new])
+    # A caller tells a stop from a check that could not be carried out by the
+    # exit code, and argparse exits 2 for a command line it cannot read.
+    wrong = subprocess.run([CHECK, "--no-such-option", new], capture_output=True, text=True)
+    r.case("and the command exits 3, which argparse does not exit with for a wrong command line",
+           ran.returncode == 3 and wrong.returncode == 2,
+           f"exit {ran.returncode}, wrong command line {wrong.returncode}\n{ran.stdout}{ran.stderr}")
+    # The message is what a person reads, on the phone or in the record, and
+    # it has to say what is wrong and what settles it.
+    r.case("its message names the package, the file and the library",
+           "new-thing 1-1, not in production yet: usr/bin/new-thing needs libelsewhere.so.1"
+           in ran.stdout, ran.stdout)
+    r.case("and says what settles it",
+           "its PKGBUILD has to follow the library" in ran.stdout
+           and "unshipped-libraries.tsv" in ran.stdout, ran.stdout)
+
+    print("\na package of which production holds another build:")
+    before = os.path.join(root, "before")
+    viewer_before = make_package(before, "viewer", "1.0-1",
+                                 {"usr/bin/viewer": elf_image(["libdisplay-info.so.3"])})
+    world = World(root, production=[viewer_before])
+    # Arch has gone over to libdisplay-info.so.4, and the version about to be
+    # released was built against .so.3 all the same: a binary of the upstream,
+    # or a build from before Arch changed.
+    viewer = world.package("viewer", "1.1-1", {"usr/bin/viewer": elf_image(["libdisplay-info.so.3"])})
+    result = world.check(module, [viewer])
+    r.case("needing what Arch no longer ships stops the release",
+           cases(result).get("stops") == [("changed", "viewer", "libdisplay-info.so.3")], cases(result))
+    ran = world.run([viewer])
+    r.case("and its message names both versions",
+           "viewer 1.1-1, 1.0-1 in production: usr/bin/viewer needs libdisplay-info.so.3"
+           in ran.stdout, ran.stdout)
+    # A rebuild for the AUR's sake raises pkgrel alone, and the files may
+    # come out as they were: a version that differs in its last part is a
+    # version that differs.
+    viewer = world.package("viewer", "1.0-2", {"usr/bin/viewer": elf_image(["libdisplay-info.so.3"])})
+    result = world.check(module, [viewer])
+    ran = world.run([viewer])
+    r.case("and so does one whose pkgrel alone was raised, naming both versions",
+           cases(result).get("stops") == [("changed", "viewer", "libdisplay-info.so.3")]
+           and "viewer 1.0-2, 1.0-1 in production: usr/bin/viewer needs libdisplay-info.so.3"
+           in ran.stdout, f"{cases(result)}\n{ran.stdout}")
+    # The pipeline builds again under the same version after a change in
+    # packages.d, a toolchain rebuild, or once the artefacts are deleted, and
+    # a build host seeded with older artefacts holds a build of its own. Here
+    # production has the build that links what Arch ships now, and the
+    # release one from before Arch changed: releasing it would replace what
+    # works with what does not, for everyone who installs it afterwards.
+    niri_before = make_package(before, "niri-git", "26.04.r357.g7aa0d0e-1",
+                               {"usr/bin/niri": elf_image(["libdisplay-info.so.4"])})
+    world = World(root, production=[niri_before])
+    niri = world.package("niri-git", "26.04.r357.g7aa0d0e-1",
+                         {"usr/bin/niri": elf_image(["libdisplay-info.so.3"])})
+    result = world.check(module, [niri])
+    ran = world.run([niri])
+    r.case("and so does another build of the version production holds, saying so",
+           cases(result).get("stops") == [("changed", "niri-git", "libdisplay-info.so.3")]
+           and "niri-git 26.04.r357.g7aa0d0e-1, another build of it in production: usr/bin/niri "
+               "needs libdisplay-info.so.3" in ran.stdout, f"{cases(result)}\n{ran.stdout}")
+
+    print("\na package in production exactly as it would be released:")
+    files = {"usr/bin/display-info": elf_image(["libc.so.6", "libdisplay-info.so.3"])}
+    display_info = make_package(before, "display-info", "1.0.10-2", files)
+    world = World(root, production=[display_info])
+    unchanged = world.released_as_is(display_info)
+    result = world.check(module, [unchanged])
+    # It does not load on users' machines either way, and holding the
+    # release back would change nothing about that -- only hold back every
+    # other package with it.
+    r.case("lacking a library Arch no longer ships does not stop the release",
+           cases(result) == {"stops": [], "notices": [("unchanged", "display-info", "libdisplay-info.so.3")],
+                             "excepted": []}, cases(result))
+    ran = world.run([unchanged])
+    r.case("and the command exits 0", ran.returncode == 0, f"exit {ran.returncode}\n{ran.stdout}{ran.stderr}")
+    r.case("but reports the package and the library",
+           "display-info 1.0.10-2: usr/bin/display-info needs libdisplay-info.so.3" in ran.stdout
+           and "it is reported with every run until it is settled" in ran.stdout, ran.stdout)
+    # pacman names a package by pkgname, and so does the database of
+    # production. A PKGBUILD that builds several packages gives them one
+    # pkgbase, the name of none but the first.
+    split = make_package(before, "opencl-thing", "1-1", {
+        "usr/lib/libthing-opencl.so": elf_image(["libdisplay-info.so.3"])}, base="thing")
+    world = World(root, production=[split])
+    result = world.check(module, [world.released_as_is(split)])
+    r.case("a package built beside others is found in production by its own name, not by its pkgbase",
+           cases(result) == {"stops": [], "notices": [("unchanged", "opencl-thing", "libdisplay-info.so.3")],
+                             "excepted": []}, cases(result))
+
+    print("\na library production ships today and the release does not:")
+    plugins_files = {"usr/lib/wayfire/libpixdecor.so": elf_image(["libwlroots-0.19.so"]),
+                     "usr/lib/wayfire/libfocus.so": elf_image(["libwlroots-0.19.so"])}
+    plugins_before = make_package(before, "plugins-extra", "0.10.0-2", plugins_files)
+    wlroots_before = make_package(before, "wlroots0.19", "0.19.2-1", {
+        "usr/lib/libwlroots-0.19.so": elf_image(["libc.so.6"])})
+    world = World(root, production=[plugins_before, wlroots_before])
+    plugins = world.released_as_is(plugins_before)
+    result = world.check(module, [plugins])
+    # The case wlroots0.19 would have been had it been one of ours: the
+    # package that needs it is current, and does not change, but a user who
+    # installs it after the release no longer gets what it needs.
+    r.case("dropping the package that ships it stops the release",
+           cases(result).get("stops") == [("taken-away", "plugins-extra", "libwlroots-0.19.so")],
+           cases(result))
+    ran = world.run([plugins])
+    r.case("and its message names the package that ships it today, and how many files need it",
+           "plugins-extra 0.10.0-2: usr/lib/wayfire/libfocus.so and 1 more file need "
+           "libwlroots-0.19.so, which wlroots0.19 in production ships today" in ran.stdout, ran.stdout)
+    # What settles it differs from what settles a package built against the
+    # wrong library: the package that ships the library has to stay.
+    r.case("and says that the package that ships it stays in the build",
+           "that package stays in the build until nothing that needs the library is left"
+           in ran.stdout, ran.stdout)
+    # And whoever has it installed loses the library with the upgrade.
+    wlroots_later = world.package("wlroots0.19", "0.19.3-1", {
+        "usr/lib/libwlroots-0.19.so.1": elf_image(["libc.so.6"])})
+    result = world.check(module, [plugins, wlroots_later])
+    r.case("and so does keeping that package in a version without it",
+           cases(result).get("stops") == [("taken-away", "plugins-extra", "libwlroots-0.19.so")],
+           cases(result))
+    wlroots_in_arch = make_package(os.path.join(root, "made-for-arch"), "wlroots0.19", "0.19.3-1", {
+        "usr/lib/libwlroots-0.19.so": elf_image(["libc.so.6"])})
+    world = World(root, arch_extra=[wlroots_in_arch], production=[plugins_before, wlroots_before])
+    result = world.check(module, [world.released_as_is(plugins_before)])
+    r.case("but not when Arch ships it now",
+           cases(result) == {"stops": [], "notices": [], "excepted": []}, cases(result))
+    # A file of that name in production where the files that need it do not
+    # look is no library they load today, and none that releasing takes away.
+    wlroots_aside = make_package(before, "wlroots0.19", "0.19.2-2", {
+        "usr/lib/wlroots0.19/libwlroots-0.19.so": elf_image(["libc.so.6"])})
+    world = World(root, production=[plugins_before, wlroots_aside])
+    result = world.check(module, [world.released_as_is(plugins_before)])
+    r.case("nor when production ships it only where the loader does not look",
+           cases(result) == {"stops": [], "notices": [("unchanged", "plugins-extra", "libwlroots-0.19.so")],
+                             "excepted": []}, cases(result))
+
+    print("\nunshipped-libraries.tsv:")
+    crypto = {"usr/lib/libnvidia-pkcs11.so.580": elf_image(["libcrypto.so.1.1"]),
+              "usr/lib/libnvidia-pkcs11-openssl3.so.580": elf_image(["libcrypto.so.3"])}
+    world = World(root, exemptions="nvidia-utils\tlibcrypto.so.1.1\ta second build for OpenSSL 1.1\n"
+                                   "gone-utils\tlibgone.so.1\tleft over\n")
+    nvidia = world.package("nvidia-utils", "580.1-1", crypto | {
+        "usr/lib/libcrypto.so.3": elf_image([])})
+    other = world.package("other", "1-1", {"usr/bin/other": elf_image(["libcrypto.so.1.1"])})
+    result = world.check(module, [nvidia, other])
+    r.case("a package and library it lists are passed over, though the package is new",
+           ("exempt", "nvidia-utils", "libcrypto.so.1.1") in cases(result).get("excepted", [])
+           and not any(f[1] == "nvidia-utils" for f in cases(result).get("stops", [])),
+           cases(result))
+    # The line says why one package can do without the library. Another
+    # package needing the same one has not been looked at.
+    r.case("and only for that package",
+           cases(result).get("stops") == [("new", "other", "libcrypto.so.1.1")], cases(result))
+    record = module.as_record(result) if hasattr(result, "stops") else {}
+    r.case("the record keeps the reason beside what was passed over",
+           [e.get("reason") for e in record.get("excepted", [])] == ["a second build for OpenSSL 1.1"],
+           record)
+    # A line nothing matches any more is left over from a package that
+    # changed or left the build, and nothing else would ever point at it.
+    r.case("and names a line that matched nothing",
+           record.get("unused-exemptions") == [{"package": "gone-utils", "library": "libgone.so.1",
+                                                "reason": "left over"}], record)
+
+    world = World(root, exemptions="nvidia-utils\tlibcrypto.so.1.1\n")
+    result = world.check(module, [nvidia])
+    r.case("a line without a reason stops the check, by its number",
+           "line 2" in cases(result).get("failed", ""), cases(result))
+
+    shipped = module.read_exemptions(module.EXEMPTIONS)
+    nvidia_580 = [e for e in shipped if (e.package, e.library) == ("nvidia-580xx-utils", "libcrypto.so.1.1")]
+    # The case that made exemptions necessary: without its line, the next
+    # version of nvidia-580xx-utils would stop the run.
+    r.case("the file this repository ships passes over libcrypto.so.1.1 in nvidia-580xx-utils, with a reason",
+           len(nvidia_580) == 1 and len(nvidia_580[0].reason) > 20, shipped)
+
+
+def failure_cases(r, module, root):
+    """What the check does when it cannot find out what it is asked."""
+    print("\nwhen the check cannot be carried out:")
+    world = World(root)
+    good = world.package("good", "1-1", {"usr/bin/good": elf_image(["libc.so.6"])})
+    junk = os.path.join(world.root, "release", "junk-1-1-x86_64.pkg.tar.zst")
+    write(junk, b"not an archive")
+    truncated = world.package("truncated", "1-1", {
+        "usr/bin/truncated": elf_image(["libc.so.6"])[:0x1000 + 8]})
+    result = world.check(module, [good, junk, truncated])
+    message = cases(result).get("failed", "")
+    # An archive the check could not read would otherwise be the one kind of
+    # package that is never checked, and the same goes for a file in one.
+    r.case("a package it cannot read stops it, by path",
+           junk in message, cases(result))
+    r.case("and so does an ELF file whose dynamic section is cut off, by package and file",
+           "truncated-1-1-x86_64.pkg.tar.zst: usr/bin/truncated:" in message, cases(result))
+    ran = world.run([good, junk])
+    r.case("and the command exits 1", ran.returncode == 1, f"exit {ran.returncode}\n{ran.stdout}")
+
+    nowhere = os.path.join(world.root, "mirrorlist-nowhere")
+    write(nowhere, f"Server = file://{world.root}/nowhere/$repo/os/$arch\n")
+    ran = world.run([good], mirrorlist=nowhere)
+    # Without Arch's file lists, nothing can be said about any library, and
+    # saying nothing would let every one of them through.
+    r.case("file lists that cannot be fetched stop it, with what pacman said",
+           ran.returncode == 1 and "could not be fetched" in ran.stdout
+           and "failed retrieving file 'core.files'" in ran.stdout, ran.stdout)
+    missing = os.path.join(world.root, "no-such-mirrorlist")
+    ran = world.run([good], production_mirrorlist=missing)
+    r.case("and so does a missing mirrorlist for production, by path",
+           ran.returncode == 1 and f"{missing} is missing" in ran.stdout, ran.stdout)
+
+    # A reason written in another encoding, by an editor set to Latin-1. Not
+    # read, the file passes over nothing, and the check cannot say what it
+    # would have found.
+    write(world.exemptions, "nvidia-utils\tlibcrypto.so.1.1\tfür OpenSSL 1.1\n".encode("latin-1"))
+    result = world.check(module, [good])
+    r.case("and so does an unshipped-libraries.tsv that is not UTF-8, by path",
+           f"{world.exemptions} is not UTF-8" in cases(result).get("failed", ""), cases(result))
+
+
+# The pipeline, run over a package tree whose packages are all current, so
+# that the run stages them and comes to the check without building anything.
+
+FAKE_TOOLS = ("sudo", "makepkg")
+
+
+@contextlib.contextmanager
+def output_to(path):
+    """What a run prints, its subprocesses included, into path. repo-add,
+    which stages each package, writes to the descriptors directly."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved = [os.dup(1), os.dup(2)]
+    with open(path, "w") as fh:
+        os.dup2(fh.fileno(), 1)
+        os.dup2(fh.fileno(), 2)
+        try:
+            yield
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.dup2(saved[0], 1)
+            os.dup2(saved[1], 2)
+            for fd in saved:
+                os.close(fd)
+
+
+def make_clone(root, name, artefacts, accepted=True, signed=False, pulled=None):
+    """An upstream with one commit from January, its clone in root/tree with
+    the artefacts given beside its PKGBUILD, written now, and the commit
+    accepted by the review gate, as a build host's state file holds it.
+
+    accepted=False leaves the commit unread, as for a package new to the
+    build. signed=True puts a signature beside each artefact, as a host that
+    signs leaves one, which the run takes for one only by its name. pulled,
+    where given, is the PKGBUILD of that commit and, by their paths, the
+    files of a second one, made upstream once the first was accepted, which
+    the run pulls and the review gate reads."""
+    upstream = os.path.join(root, "remotes", name)
+    os.makedirs(upstream)
+    subprocess.run(["git", "-C", upstream, "init", "--quiet", "--initial-branch=master"], check=True)
+    write(os.path.join(upstream, "PKGBUILD"),
+          pulled[0] if pulled else f"pkgname={name[4:]}\npkgver=1\npkgrel=1\narch=(x86_64)\n")
+    write(os.path.join(upstream, ".gitignore"), "*.zst\n*.sig\n")
+    subprocess.run(["git", "-C", upstream, "add", "-A"], check=True)
+    subprocess.run(["git", "-C", upstream, "commit", "--quiet", "-m", "initial"], check=True,
+                   env={**os.environ, **IN_JANUARY})
+    clone = os.path.join(root, "tree", name)
+    subprocess.run(["git", "clone", "--quiet", upstream, clone], check=True, capture_output=True)
+    if accepted:
+        subprocess.run([GATE, clone, "--accept"], check=True, capture_output=True)
+    if pulled:
+        for path, text in pulled[1].items():
+            write(os.path.join(upstream, path), text)
+        subprocess.run(["git", "-C", upstream, "add", "-A"], check=True)
+        subprocess.run(["git", "-C", upstream, "commit", "--quiet", "-m", "pulled"], check=True,
+                       env={**os.environ, **IN_JANUARY})
+    for artefact in artefacts:
+        shutil.copy(artefact, clone)
+        if signed:
+            write(os.path.join(clone, os.path.basename(artefact) + ".sig"), b"a signature")
+    return upstream
+
+
+# What run_pipeline() returns: the exit status, the run record, what notify()
+# passed on to ditana-notify, as (title, body), the tail of what the run
+# printed, and, for a host that signs, what would have gone to the servers,
+# as (files, target).
+Run = collections.namedtuple("Run", "code record sent tail uploads")
+
+
+def run_pipeline(root, world, clones, unread=(), signed=False, earlier=(), pulled=None,
+                 **settings):
+    """main() of the pipeline over root/tree, with the check reading world.
+    clones maps a package directory to its artefacts, and unread names those
+    of them the review gate has accepted nothing for. pulled maps one to a
+    commit its upstream has gained since, as make_clone() takes it.
+
+    As a build-only host runs it, or, signed, as a host that holds the key
+    runs it every night. This host holds none, so there gpg is a program
+    that agrees to everything, and what copy_to_servers() is given is
+    recorded rather than sent. notify() is the pipeline's own, and what it
+    passes on reaches a stand-in for ditana-notify that keeps it.
+
+    earlier names runs before this one, each by when it started and what its
+    check of the libraries found, for records written by the pipeline's own
+    RunRecord. settings are set on soname-check as the pipeline loads it."""
+    lines = []
+    for name, artefacts in clones.items():
+        upstream = make_clone(root, name, artefacts, accepted=name not in unread, signed=signed,
+                              pulled=(pulled or {}).get(name))
+        lines.append(f"{name}\torigin\t{upstream}\n")
+    write(os.path.join(root, "packages.tsv"), "".join(lines))
+    stubs = os.path.join(root, "stubs")
+    for tool in FAKE_TOOLS:
+        write(os.path.join(stubs, tool), f"#!/bin/sh\necho '{tool} was reached' >&2\nexit 1\n", 0o755)
+    if signed:
+        write(os.path.join(stubs, "gpg"), "#!/bin/sh\nexit 0\n", 0o755)
+    # Title and body as notify() passes them on, each ended by a NUL, which
+    # no argument can hold.
+    notifications = os.path.join(root, "notifications")
+    write(os.path.join(stubs, "ditana-notify"),
+          f"#!/bin/sh\nprintf '%s\\0%s\\0' \"$1\" \"$2\" >> '{notifications}'\n", 0o755)
+    # notify() reaches the stand-in above, but a message that reached
+    # ditana-notify anyway would go to a phone on a workstation that has a
+    # transport set up.
+    write(os.path.join(root, "maintenance.conf"), 'NOTIFY_COMMAND=""\n')
+    write(os.path.join(root, "package-build.conf"), "# no servers here\n")
+    os.makedirs(os.path.join(root, "packages.d"), exist_ok=True)
+    os.makedirs(os.path.join(root, "buildroot-package"), exist_ok=True)
+
+    environment = dict(os.environ)
+    os.environ["PATH"] = stubs + os.pathsep + os.environ["PATH"]
+    os.environ["DITANA_MAINTENANCE_CONF"] = os.path.join(root, "maintenance.conf")
+    os.environ["DITANA_BUILD_CONF"] = os.path.join(root, "package-build.conf")
+    tree = os.path.join(root, "tree")
+    log = os.path.join(root, "run.log")
+    started_in = os.getcwd()
+    os.chdir(tree)
+    uploads, written = [], set()
+    try:
+        pipeline = load(os.path.join(HERE, "build-ditana-packages"), "build_ditana_packages")
+        pipeline.MANIFEST = os.path.join(root, "packages.tsv")
+        pipeline.PACKAGE_SETTINGS = os.path.join(root, "packages.d")
+        pipeline.BUILDROOT_CACHE = os.path.join(root, "buildroot-cache")
+        pipeline.BUILDROOT_PACKAGE_CONF = os.path.join(root, "buildroot-package", "makepkg.conf")
+        # The one step replaced: it runs pacman as root within this host's
+        # chroot, and nothing is built in these trees.
+        pipeline.update_buildroot = lambda: None
+        # The check reads world instead of the repositories of this host,
+        # as soname-check reads whatever it is pointed at.
+        load_check = pipeline.soname_check
+
+        def soname_check():
+            check = load_check()
+            check.MIRRORLIST = world.mirrorlist
+            check.PRODUCTION_MIRRORLIST = world.production_mirrorlist
+            check.EXEMPTIONS = world.exemptions
+            for name, value in settings.items():
+                setattr(check, name, value)
+            return check
+        pipeline.soname_check = soname_check
+        pipeline.DITANA_NOTIFY = os.path.join(stubs, "ditana-notify")
+        if signed:
+            pipeline.copy_to_servers = lambda files, target: uploads.append((list(files), target))
+            pipeline.clean_testing_directory = lambda target: None
+        for started, libraries in earlier:
+            before = pipeline.RunRecord()
+            before.started, before.libraries = started, libraries
+            before.finish("built", "no package needed rebuilding")
+            written.add(before.write(pipeline.RUN_RECORDS))
+        sys.argv = ["build-ditana-packages"] + ([] if signed else ["--build-only"])
+        with output_to(log):
+            try:
+                pipeline.main()
+                code = 0
+            except SystemExit as e:
+                code = e.code
+    finally:
+        os.chdir(started_in)
+        os.environ.clear()
+        os.environ.update(environment)
+
+    records = [f for f in glob.glob(os.path.join(tree, "build-runs", "*.json"))
+               if os.path.basename(f) not in written | {"index.json"}]
+    record = {}
+    if len(records) == 1:
+        with open(records[0]) as fh:
+            record = json.load(fh)
+    sent = []
+    if os.path.exists(notifications):
+        with open(notifications, "rb") as fh:
+            fields = [f.decode("utf-8", "surrogateescape") for f in fh.read().split(b"\0")[:-1]]
+        sent = list(zip(fields[::2], fields[1::2]))
+    with open(log) as fh:
+        return Run(code, record, sent, fh.read()[-3000:], uploads)
+
+
+def pipeline_cases(r, module, root):
+    """What the check does to a run of the pipeline."""
+    print("\na run whose release would break a package:")
+    plugins_files = {"usr/lib/wayfire/libpixdecor.so": elf_image(["libwlroots-0.19.so"])}
+    before = os.path.join(root, "before")
+    plugins = make_package(before, "plugins-extra", "0.10.0-2", plugins_files)
+    # Versions of four parts, as nwg-launchers has: to the rule that keeps
+    # the addresses of the servers out of the published record, 0.7.1.1 is
+    # one, and the message read "viewer <server>-1".
+    world = World(root, production=[
+        make_package(before, "viewer", "0.7.1.0-1", {"usr/bin/viewer": elf_image(["libdisplay-info.so.3"])}),
+        plugins])
+    viewer = world.package("viewer", "0.7.1.1-1", {"usr/bin/viewer": elf_image(["libdisplay-info.so.3"])})
+    run = run_pipeline(os.path.join(root, "stop"), world,
+                       {"001-viewer": [viewer], "002-plugins-extra": [plugins]})
+    message = run.record.get("message", "")
+    libraries = run.record.get("libraries", {})
+    r.case("stops", run.code == 1, f"exit {run.code}\n{run.tail}")
+    # publish-ditana-build refuses a run that did not end as built, and
+    # ditana-package-build goes no further than a pipeline that failed: so
+    # held back here is held back everywhere.
+    r.case("and is held back", run.record.get("outcome") == "held-back", run.record.get("outcome"))
+    r.case("with the package, the file and the library in its message, each version as it is",
+           "viewer 0.7.1.1-1, 0.7.1.0-1 in production: usr/bin/viewer needs libdisplay-info.so.3"
+           in message, message or run.tail)
+    r.case("and the package that only needs a notice in the same message",
+           "plugins-extra 0.10.0-2: usr/lib/wayfire/libpixdecor.so needs libwlroots-0.19.so" in message,
+           message)
+    r.case("which is the one message the night sends",
+           [title for title, _ in run.sent] == ["Ditana build stopped"], run.sent)
+    # What an earlier run found is for a night that does not come this far.
+    r.case("and says nothing of an earlier check",
+           "last checked" not in message and "No run has checked" not in message, message)
+    r.case("and the record keeps the result",
+           libraries.get("result") == "stopped"
+           and [(f["case"], f["package"], f["files"]) for f in libraries.get("stops", [])]
+           == [("changed", "viewer", ["usr/bin/viewer"])]
+           and [f["package"] for f in libraries.get("notices", [])] == ["plugins-extra"],
+           libraries)
+
+    print("\na run on a host that signs, whose release would break a package:")
+    world = World(root, production=[
+        make_package(before, "viewer", "0.7.1.0-1", {"usr/bin/viewer": elf_image(["libdisplay-info.so.3"])})])
+    run = run_pipeline(os.path.join(root, "signed"), world, {"001-viewer": [viewer]}, signed=True)
+    uploaded = [os.path.basename(f) for files, _ in run.uploads for f in files]
+    r.case("stops", run.code == 1 and run.record.get("libraries", {}).get("result") == "stopped",
+           f"exit {run.code}\n{run.tail}")
+    # Every package goes to testing as soon as it is staged, as it does
+    # whenever a run stops after the first of them. The database is what
+    # makes them a repository, and it goes last: after the check, which
+    # build-only runs, which upload nothing, cannot tell.
+    r.case("with its packages in testing, but not the database that would make them a repository",
+           os.path.basename(viewer) in uploaded and not any(f.startswith("ditana.") for f in uploaded),
+           run.uploads)
+
+    print("\na run whose release only has a package that needs a notice:")
+    world = World(root, production=[plugins])
+    run = run_pipeline(os.path.join(root, "notice"), world, {"002-plugins-extra": [plugins]})
+    r.case("goes on to the end", run.code == 0 and run.record.get("outcome") == "built",
+           f"exit {run.code}, {run.record.get('outcome')}\n{run.record.get('message') or run.tail}")
+    notices = [body for title, body in run.sent if title == "Ditana packages need libraries Arch no longer ships"]
+    r.case("and sends the notice, naming the package and the library",
+           len(notices) == 1 and "plugins-extra 0.10.0-2: usr/lib/wayfire/libpixdecor.so needs "
+           "libwlroots-0.19.so" in notices[0], run.sent)
+    r.case("which the record keeps as well",
+           run.record.get("libraries", {}).get("result") == "passed"
+           and [f["case"] for f in run.record.get("libraries", {}).get("notices", [])] == ["unchanged"],
+           run.record.get("libraries"))
+
+    print("\na run that stops before it comes to the check:")
+    # The night before came to the check, and found a package that lacks a
+    # library in production already; the night before that found another.
+    # Tonight a new package waits for the review gate, which stops the run
+    # first -- about every three and a half nights.
+    def night(day):
+        return datetime.datetime(2026, 1, day, 2, 0, tzinfo=datetime.timezone.utc)
+    notice = module.Finding("unchanged", "plugins-extra", "0.7.1.1-1", "libwlroots-0.19.so",
+                            ["usr/lib/wayfire/libpixdecor.so"], "0.7.1.1-1", [], "")
+    settled = notice._replace(package="settled-since", library="libsettled.so.1")
+    earlier = [(night(2), module.as_record(module.Result([], [settled], [], []))),
+               (night(3), module.as_record(module.Result([], [notice], [], [])))]
+    named = "plugins-extra 0.7.1.1-1: usr/lib/wayfire/libpixdecor.so needs libwlroots-0.19.so"
+    world = World(root, production=[plugins])
+    run = run_pipeline(os.path.join(root, "gate"), world,
+                       {"001-unread": [], "002-plugins-extra": [plugins]},
+                       unread=("001-unread",), earlier=earlier)
+    message = run.record.get("message", "")
+    r.case("stops at the review gate, which its message names first",
+           run.code == 1 and message.startswith("the PKGBUILD review gate stopped 001-unread"),
+           message or run.tail)
+    r.case("and then what the last check found, with when, each version as it is",
+           "The libraries were last checked by the run of 2026-01-03 02:00 UTC." in message
+           and named in message and message.index(named) > message.index("review gate"), message)
+    r.case("and nothing an older one found", "settled-since" not in message, message)
+    # The night's one message is what reaches the phone, as much of it as
+    # notify() passes on.
+    body = [body for title, body in run.sent if title == "Ditana build stopped"]
+    r.case("which the night's one message carries, within what reaches the phone",
+           len(run.sent) == 1 and len(body) == 1 and named in body[0], run.sent)
+    r.case("and its record has no result of its own", "libraries" not in run.record,
+           run.record.get("libraries"))
+    # A package that fails to build stops the run as a failure, and not as a
+    # stop, by another path through the pipeline.
+    world = World(root, production=[plugins])
+    run = run_pipeline(os.path.join(root, "failed"), world,
+                       {"001-unbuilt": [], "002-plugins-extra": [plugins]}, earlier=earlier)
+    message = run.record.get("message", "")
+    r.case("and so does a run that fails, after what failed",
+           run.code == 1 and message.startswith("CalledProcessError")
+           and named in message and [title for title, _ in run.sent] == ["Ditana build failed"],
+           message or run.tail)
+    world = World(root, production=[plugins])
+    run = run_pipeline(os.path.join(root, "first"), world,
+                       {"001-unread": [], "002-plugins-extra": [plugins]}, unread=("001-unread",))
+    r.case("and one with no run before it that came to the check says so",
+           run.record.get("message", "").endswith("\n\nNo run has checked the libraries yet."),
+           run.record.get("message") or run.tail)
+    # From 2026-12-20 to 2026-12-22 the gate's own text was 1434 characters
+    # long: the commit it stopped nvidia-580xx-utils for added a file to
+    # source, and the gate names both source arrays in full. notify() cut the
+    # push at 1500 characters then, and what the last check found, which
+    # follows the gate's text, would not have reached the phone. A commit that
+    # has the gate say the same, the PKGBUILD cut down to what the gate reads:
+    sources = ["nvidia-drm-outputclass.conf", "nvidia-utils.sysusers", "nvidia.rules",
+               "systemd-homed-override.conf", "systemd-suspend-override.conf",
+               "nvidia-580xx-utils.conf",
+               "https://download.nvidia.com/XFree86/Linux-x86_64/580.196.11/"
+               "NVIDIA-Linux-x86_64-580.196.11.run",
+               "0001-Enable-atomic-kernel-modesetting-by-default.patch",
+               "0002-Fix-hardware-cursor-crash.patch",
+               "0005-uvm-Guard-bottom-half-queue-flush-on-suspend.patch",
+               "kwin-580xx-override.conf", "limit-vram-usage"]
+
+    def nvidia(source, body):
+        listed = "\n        ".join(f"'{s}'" for s in source)
+        return (f"pkgbase=nvidia-580xx-utils\npkgname=('nvidia-580xx-utils')\npkgver=580.196.11\n"
+                f"pkgrel=1\narch=('x86_64')\nsource=({listed})\n\n"
+                f"package_nvidia-580xx-utils() {{\n{body}}}\n")
+    rules = '    install -Dm644 nvidia.rules "$pkgdir/usr/lib/udev/rules.d/60-nvidia.rules"\n'
+    ignore_abi = ('    install -Dm644 nvidia-ignore-abi.conf '
+                  '"$pkgdir/usr/share/X11/xorg.conf.d/10-nvidia-ignore-abi.conf"\n')
+    pull = (nvidia(sources, rules),
+            {"PKGBUILD": nvidia(sources[:1] + ["nvidia-ignore-abi.conf"] + sources[1:],
+                                rules + ignore_abi),
+             "nvidia-ignore-abi.conf": "a file the package installs\n"})
+    world = World(root, production=[plugins])
+    run = run_pipeline(os.path.join(root, "long-gate"), world,
+                       {"001-nvidia-580xx-utils": [], "002-plugins-extra": [plugins]},
+                       pulled={"001-nvidia-580xx-utils": pull}, earlier=earlier)
+    body = [body for title, body in run.sent if title == "Ditana build stopped"]
+    last = "\n\nThe libraries were last checked by the run of 2026-01-03 02:00 UTC.\n"
+    # With less of the gate's text ahead of it, 1500 characters would have
+    # done, and this would ask nothing the stop at 001-unread above does not.
+    r.case("and what the last check found is in what notify() passes on, after a stop at "
+           "the gate as long as that of 2026-12-20",
+           len(body) == 1 and body[0].find(last) >= 1434 and named in body[0],
+           body or run.tail)
+    # Of a message longer than a push holds, notify() passes on the start, as
+    # much as ntfy delivers as a message: one of 4096 bytes or more reaches
+    # the phone as a file to fetch. A last check that found 60 notices, as one
+    # might after Arch took out a library many packages need, makes such a
+    # message.
+    crowded = [(night(3), module.as_record(module.Result(
+        [], [notice._replace(package=f"package-{n}") for n in range(60)], [], [])))]
+    world = World(root, production=[plugins])
+    run = run_pipeline(os.path.join(root, "crowded"), world,
+                       {"001-unread": [], "002-plugins-extra": [plugins]},
+                       unread=("001-unread",), earlier=crowded)
+    body = [body for title, body in run.sent if title == "Ditana build stopped"]
+    r.case("and of a message longer than a push holds, its first 4095 bytes",
+           len(run.record.get("message", "").encode()) > 4095 and len(body) == 1
+           and len(body[0].encode()) == 4095
+           and body[0].startswith("the PKGBUILD review gate stopped 001-unread:"),
+           [(len(b.encode()), b[:200]) for b in body] or run.tail)
+
+    print("\na run whose check cannot be carried out:")
+    world = World(root)
+    os.remove(world.production_mirrorlist)
+    app = world.package("app", "1-1", {"usr/bin/app": elf_image(["libc.so.6"])})
+    run = run_pipeline(os.path.join(root, "unchecked"), world, {"001-app": [app]})
+    # A release whose libraries nobody looked at is the one the check exists
+    # to prevent, so a check that could not look stops the run as well.
+    r.case("stops, held back", run.code == 1 and run.record.get("outcome") == "held-back",
+           f"exit {run.code}, {run.record.get('outcome')}\n{run.tail}")
+    r.case("saying why", "could not be checked" in run.record.get("message", "")
+           and "ditana-mirrorlist is missing" in run.record.get("message", ""), run.record.get("message"))
+    r.case("and the record says that nothing was checked",
+           run.record.get("libraries", {}).get("result") == "not-checked", run.record.get("libraries"))
+    # An archive the check cannot read is named by its file name, which
+    # carries its version, of four parts here as nwg-launchers' does.
+    world = World(root)
+    truncated = world.package("app", "0.7.1.1-1", {
+        "usr/bin/app": elf_image(["libc.so.6"])[:0x1000 + 8]})
+    run = run_pipeline(os.path.join(root, "unreadable"), world, {"001-app": [truncated]})
+    detail = run.record.get("libraries", {}).get("detail", "")
+    r.case("and names an archive it cannot read by its file name, its version as it is",
+           run.record.get("libraries", {}).get("result") == "not-checked"
+           and "/001-app/app-0.7.1.1-1-x86_64.pkg.tar.zst: usr/bin/app:" in detail
+           and "app-0.7.1.1-1-x86_64.pkg.tar.zst" in run.record.get("message", ""),
+           f"{detail}\n{run.record.get('message') or run.tail}")
+    # A failure that is none of the check's own: the directory below which
+    # it fetches the file lists cannot be written, as when /var/tmp is full
+    # or mounted read-only.
+    world = World(root)
+    app = world.package("app", "1-1", {"usr/bin/app": elf_image(["libc.so.6"])})
+    run = run_pipeline(os.path.join(root, "unwritable"), world, {"001-app": [app]},
+                       SCRATCH=os.path.join(world.root, "no-such-directory"))
+    r.case("and so does one that fails in a way of its own, recorded as not checked, by its kind",
+           run.code == 1 and run.record.get("outcome") == "held-back"
+           and run.record.get("libraries", {}).get("result") == "not-checked"
+           and "could not be checked:\nFileNotFoundError" in run.record.get("message", ""),
+           f"exit {run.code}\n{run.record.get('message') or run.tail}")
+
+
+def main():
+    r = Report()
+    module = load(CHECK, "soname_check")
+    with tempfile.TemporaryDirectory() as root:
+        elf_cases(r, module, root)
+        check_cases(r, module, root)
+        failure_cases(r, module, root)
+    with tempfile.TemporaryDirectory() as root:
+        pipeline_cases(r, module, root)
+
+    print(f"\n--- {r.checked - len(r.failures)} of {r.checked} checks passed")
+    if r.failures:
+        print(f"{len(r.failures)} failed: " + ", ".join(r.failures))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -60,6 +60,8 @@ Run it again each time an update to this repository changes what it configures, 
 
 The host's own `/etc/pacman.conf` needs the Ditana repository to be configured and synchronized as well. The review gate resolves newly added dependencies against the host, not against the chroot, and without it a dependency on another Ditana package looks unsatisfiable.
 
+The host also needs `/etc/pacman.d/ditana-mirrorlist`, which the `ditana-mirrorlist` package installs and every Ditana installation has. Before every release the pipeline checks the libraries the packages need against production, the repository users install from, and reaches it as they do, through that file. Without it every run stops at that check, after the last package has been built; `README.md` says what the check does, under "The libraries a package needs".
+
 ## Where it publishes
 
 `setup-buildroot` writes `/etc/ditana/package-build.conf` and preserves the two values it cannot derive:

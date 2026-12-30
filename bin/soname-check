@@ -1,0 +1,875 @@
+#!/usr/bin/env python
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Find the libraries the packages of a release need and nothing would ship.
+
+An ELF file names the shared libraries it needs by soname (DT_NEEDED), and the
+dynamic loader refuses to load it while one of them is missing. A package from
+the AUR is rebuilt here only when its PKGBUILD or its upstream moves. So when
+Arch replaces a library with one of a new soname -- libdisplay-info 0.4.0
+brought libdisplay-info.so.4 in place of .so.3 on 2026-12-19 -- or drops it, as
+it dropped wlroots0.19, a package built against the old one goes on needing
+it, and nothing said so until a program no longer started on a user's machine.
+
+A library an ELF file of the release needs counts as shipped where the loader
+finds it: a package of the release, or of Arch's core, extra or multilib, has
+a file of that name directly in /usr/lib -- in /usr/lib32 for a 32-bit file --
+or in a directory of the file's RUNPATH, or of its RPATH if it has no RUNPATH,
+with $ORIGIN standing for the directory the file lies in. A file of that name
+anywhere else is no library the loader would load for it. What nothing ships
+so is a finding, and what it means is decided against production, the
+repository users install Ditana from today:
+
+    stop    the package is new, or production holds another build of it --
+            another version, or the same one built again, as the checksum
+            of its archive says: releasing would ship files that cannot load
+    stop    production ships the library today, and the release no longer
+            does: releasing would take it away from what needs it
+    notice  the package is in production exactly as it would be released,
+            the same archive, and lacks the library only because Arch no
+            longer ships it: releasing changes nothing about that, and
+            stopping would only hold back everything else
+
+A package may need a library on purpose that nothing ships: NVIDIA puts a
+PKCS#11 module built for OpenSSL 1.1 beside the one for OpenSSL 3. Such a
+package and library are listed in unshipped-libraries.tsv, with the reason,
+and are neither a stop nor a notice.
+
+Only ELF files for x86 are read. A package may carry firmware or code for
+another processor as ELF files too, and no loader on this machine reads those.
+
+build-ditana-packages loads this as a module and runs it over the packages it
+is about to release. Run by hand, it takes package archives:
+
+    soname-check [--exemptions FILE] [--mirrorlist FILE]
+                 [--production-mirrorlist FILE] PACKAGE...
+
+Exit codes:
+    0   nothing stops the release; notices may have been printed
+    3   at least one finding stops it
+    1   the check could not be carried out: a package or a file list could
+        not be read, or unshipped-libraries.tsv is not as it has to be
+    2   is argparse's, for a command line it cannot make sense of
+"""
+
+import argparse
+import collections
+import hashlib
+import os
+import re
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+# What a check reads unless it is told otherwise; build-ditana-packages tells
+# it nothing. Production is reached as users reach it, through their
+# mirrorlist, and not through testing: a run empties testing at its start
+# and fills it as it goes.
+MIRRORLIST = "/etc/pacman.d/mirrorlist"
+PRODUCTION_MIRRORLIST = "/etc/pacman.d/ditana-mirrorlist"
+EXEMPTIONS = os.path.normpath(os.path.join(HERE, "..", "unshipped-libraries.tsv"))
+
+ARCH_REPOSITORIES = ("core", "extra", "multilib")
+# The section users have for Ditana in their pacman.conf, which names its
+# database files as well: ditana.files.
+PRODUCTION_REPOSITORY = "ditana"
+# Where the loader looks for a library after the RUNPATH of the file that
+# needs it, as a directory in a package: the 64-bit loader in the first, the
+# 32-bit one of lib32-glibc in the second, and neither in the other's.
+LOADER_DIRECTORY = {True: "usr/lib", False: "usr/lib32"}
+
+# The file lists of extra alone are some 50 MB, and /tmp may be a tmpfs.
+SCRATCH = "/var/tmp"
+
+ELF_MACHINES = (3, 62)          # EM_386, EM_X86_64
+PT_LOAD, PT_DYNAMIC = 1, 2
+DT_NULL, DT_NEEDED, DT_STRTAB, DT_RPATH, DT_RUNPATH = 0, 1, 5, 15, 29
+PN_XNUM = 0xFFFF
+# The shortest ELF header, that of a 32-bit file.
+ELF_HEADER = 52
+
+
+class CheckFailed(Exception):
+    """The check could not be carried out, so what it would find is unknown."""
+
+
+class Unreadable(Exception):
+    """A package, or an ELF file in one, that cannot be read as it claims to be."""
+
+
+# What an ELF file tells the loader about the libraries it needs: whether it
+# is a 64-bit file, the sonames in the order it names them, and the search
+# paths of its RUNPATH and its RPATH, None where it has none.
+Elf = collections.namedtuple("Elf", "is_64 needed runpath rpath")
+
+
+def read_elf(data):
+    """What an ELF image tells the loader about the libraries it needs.
+
+    None for data that is no ELF file for x86 -- a script, a file too short to
+    hold an ELF header, firmware for another processor. A static program, an
+    object file or a kernel module needs nothing.
+
+    >>> read_elf(b"#!/bin/sh\\necho hello\\n") is None
+    True
+    >>> read_elf(b"\\x7fELF") is None
+    True
+
+    An ELF file for x86 whose headers point past its end is no ELF file a
+    loader would read, and it is not taken for one that needs nothing:
+
+    >>> header = bytearray(64)
+    >>> header[:6] = b"\\x7fELF\\x02\\x01"
+    >>> header[18] = 62                               # EM_X86_64
+    >>> header[32] = 200                              # e_phoff, past the end
+    >>> header[56] = 1                                # e_phnum
+    >>> try:
+    ...     read_elf(bytes(header))
+    ... except Unreadable:
+    ...     print("unreadable")
+    unreadable
+    """
+    if data[:4] != b"\x7fELF" or len(data) < ELF_HEADER:
+        return None
+    elf_class, encoding = data[4], data[5]
+    order = {1: "<", 2: ">"}.get(encoding)
+    if elf_class not in (1, 2) or order is None:
+        return None
+    machine, = struct.unpack_from(order + "H", data, 18)
+    if machine not in ELF_MACHINES:
+        return None
+    try:
+        return _dynamic(data, elf_class == 2, order)
+    except (struct.error, ValueError) as e:
+        raise Unreadable(str(e)) from None
+
+
+def _dynamic(data, is_64, order):
+    if is_64:
+        phoff, shoff = struct.unpack_from(order + "QQ", data, 32)
+        phentsize, phnum = struct.unpack_from(order + "HH", data, 54)
+        program_header = order + "IIQQQQQQ"
+        fields = (0, 2, 3, 5)           # p_type, p_offset, p_vaddr, p_filesz
+        dynamic_entry = order + "qQ"
+        sh_info = 44
+    else:
+        phoff, shoff = struct.unpack_from(order + "II", data, 28)
+        phentsize, phnum = struct.unpack_from(order + "HH", data, 42)
+        program_header = order + "8I"
+        fields = (0, 1, 2, 4)
+        dynamic_entry = order + "iI"
+        sh_info = 28
+    if phnum == PN_XNUM:
+        # More program headers than the field can count: the number is kept
+        # in the first section header instead.
+        phnum, = struct.unpack_from(order + "I", data, shoff + sh_info)
+
+    loads, dynamic = [], None
+    for index in range(phnum):
+        header = struct.unpack_from(program_header, data, phoff + index * phentsize)
+        kind, offset, address, size = (header[i] for i in fields)
+        if kind == PT_LOAD:
+            loads.append((address, offset, size))
+        elif kind == PT_DYNAMIC:
+            dynamic = (offset, size)
+    if dynamic is None:
+        return Elf(is_64, [], None, None)
+
+    needed, strtab, paths = [], None, {}
+    step = struct.calcsize(dynamic_entry)
+    offset, size = dynamic
+    for at in range(offset, offset + size - step + 1, step):
+        tag, value = struct.unpack_from(dynamic_entry, data, at)
+        if tag == DT_NULL:
+            break
+        if tag == DT_NEEDED:
+            needed.append(value)
+        elif tag == DT_STRTAB:
+            strtab = value
+        elif tag in (DT_RUNPATH, DT_RPATH):
+            # Of a tag that should come once, the loader keeps the last.
+            paths[tag] = value
+    if not needed:
+        return Elf(is_64, [], None, None)
+    if strtab is None:
+        raise ValueError("it names libraries it needs, but no string table to read them from")
+    # DT_STRTAB is an address once loaded, and the segment that holds it says
+    # where that address lies in the file.
+    base = next((strtab - address + offset for address, offset, size in loads
+                 if address <= strtab < address + size), None)
+    if base is None:
+        raise ValueError(f"its string table at {strtab:#x} lies in no segment of the file")
+
+    def string(value):
+        end = data.index(b"\0", base + value)
+        return data[base + value:end].decode("utf-8", "replace")
+    return Elf(is_64, [string(value) for value in needed],
+               *(string(paths[tag]) if tag in paths else None for tag in (DT_RUNPATH, DT_RPATH)))
+
+
+# $ORIGIN, as the loader recognises it: braced, or followed by no character
+# that could continue the name.
+ORIGIN = re.compile(r"\$(?:\{ORIGIN\}|ORIGIN(?![A-Za-z0-9_]))")
+
+
+def search_directories(path, elf):
+    """Where the loader looks for a library the ELF file at path needs, as
+    directories in a package, in its order.
+
+    First the directories of the file's RUNPATH, or of its RPATH when it has
+    no RUNPATH -- the loader reads an RPATH only then -- with $ORIGIN standing
+    for the directory the file lies in; then /usr/lib, or /usr/lib32 for a
+    32-bit file.
+
+    >>> search_directories("usr/bin/app", Elf(True, ["libapp.so.0"],
+    ...                                       "$ORIGIN/../lib/app:/opt/app/lib/", "/ignored"))
+    ['usr/lib/app', 'opt/app/lib', 'usr/lib']
+    >>> search_directories("usr/lib32/app/run", Elf(False, ["libx.so.1"], None, "${ORIGIN}"))
+    ['usr/lib32/app', 'usr/lib32']
+
+    A directory that is not absolute is one the loader takes from the working
+    directory of the process, which no package decides, and one holding
+    another of the loader's tokens, such as $LIB, depends on how glibc was
+    built. Neither is a place a library could be counted as shipped in:
+
+    >>> search_directories("usr/bin/app", Elf(True, ["libx.so.1"], "lib::$LIB/x:/usr/lib/x", None))
+    ['usr/lib/x', 'usr/lib']
+    """
+    named = elf.runpath if elf.runpath is not None else elf.rpath
+    directories = []
+    for entry in (named or "").split(":"):
+        entry = ORIGIN.sub(lambda _: "/" + os.path.dirname(path), entry)
+        if entry.startswith("/") and "$" not in entry:
+            directories.append(os.path.normpath(entry).lstrip("/"))
+    return directories + [LOADER_DIRECTORY[elf.is_64]]
+
+
+# sha256: the checksum of the archive, as a repository database keeps it.
+# files: every path in the package that is not a directory. needs: a Need for
+# each library each of its ELF files needs.
+Package = collections.namedtuple("Package", "path name version sha256 files needs")
+# A library the ELF file at path needs, and the directories the loader looks
+# for it in.
+Need = collections.namedtuple("Need", "path library directories")
+
+
+def read_package(path):
+    """What a package archive holds, and what each of its ELF files needs.
+
+    Every failure to read it raises Unreadable, whatever its cause: a package
+    the check cannot read would otherwise be the one kind it never checks.
+    """
+    name = version = None
+    files, needs = [], []
+    try:
+        with open(path, "rb") as fh:
+            sha256 = hashlib.file_digest(fh, "sha256").hexdigest()
+        with tarfile.open(path, "r:*") as archive:
+            for member in archive:
+                if member.name == ".PKGINFO":
+                    text = archive.extractfile(member).read().decode("utf-8", "replace")
+                    for line in text.splitlines():
+                        key, _, value = line.partition(" = ")
+                        if key == "pkgname":
+                            name = value.strip()
+                        elif key == "pkgver":
+                            version = value.strip()
+                    continue
+                if member.name.startswith(".") or member.isdir():
+                    continue
+                files.append(member.name)
+                if not member.isfile() or member.size < ELF_HEADER:
+                    continue
+                stream = archive.extractfile(member)
+                head = stream.read(4)
+                if head != b"\x7fELF":
+                    continue
+                try:
+                    elf = read_elf(head + stream.read())
+                except Unreadable as e:
+                    raise Unreadable(f"{member.name}: {e}") from None
+                if elf is not None:
+                    directories = search_directories(member.name, elf)
+                    needs += [Need(member.name, library, directories) for library in elf.needed]
+    except Unreadable:
+        raise
+    except Exception as e:
+        raise Unreadable(f"{type(e).__name__}: {e}") from None
+    if name is None or version is None:
+        raise Unreadable("it has no .PKGINFO naming the package and its version")
+    return Package(path, name, version, sha256, files, needs)
+
+
+Exemption = collections.namedtuple("Exemption", "package library reason")
+
+
+def read_exemptions(path):
+    """The packages that may need a library nothing ships, from unshipped-libraries.tsv."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError as e:
+        raise CheckFailed(f"{path} could not be read: {e}") from None
+    except UnicodeDecodeError as e:
+        raise CheckFailed(f"{path} is not UTF-8: {e}") from None
+    return read_exemptions.parse(lines, os.path.basename(path))
+
+
+def _parse_exemptions(lines, name="unshipped-libraries.tsv"):
+    """One exemption per line: package, library and reason, separated by tabs.
+
+    >>> _parse_exemptions(["# package<TAB>library<TAB>reason", "",
+    ...     "nvidia-580xx-utils\\tlibcrypto.so.1.1\\tthe module for OpenSSL 3 is beside it"])
+    [Exemption(package='nvidia-580xx-utils', library='libcrypto.so.1.1', reason='the module for OpenSSL 3 is beside it')]
+
+    The reason is not optional. A line without one is no exemption, and the
+    check stops rather than guess what was meant, naming every such line as
+    Python writes it, so that a space where a tab belongs shows:
+
+    >>> try:
+    ...     _parse_exemptions(["a\\tliba.so.1", "b\\t\\tfor a reason", "c libc.so.1 reason"])
+    ... except CheckFailed as e:
+    ...     print(e)
+    unshipped-libraries.tsv has lines that are not a package, a library and the reason, separated by tabs:
+      line 1: 'a\\tliba.so.1'
+      line 2: 'b\\t\\tfor a reason'
+      line 3: 'c libc.so.1 reason'
+    """
+    found, malformed = [], []
+    for number, line in enumerate(lines, 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = [field.strip() for field in line.split("\t")]
+        if len(fields) != 3 or not all(fields):
+            malformed.append(f"\n  line {number}: {line!r}")
+            continue
+        found.append(Exemption(*fields))
+    if malformed:
+        raise CheckFailed(f"{name} has lines that are not a package, a library and the "
+                          f"reason, separated by tabs:" + "".join(malformed))
+    return found
+
+
+read_exemptions.parse = _parse_exemptions
+
+
+def pacman_conf(mirrorlist, production_mirrorlist):
+    """The configuration the file lists are fetched with.
+
+    SigLevel = Never, because nothing is installed from these repositories:
+    Arch signs no database at all, and the worst a forged file list could do
+    is change what this check says.
+
+    >>> print(pacman_conf("/m", "/p"))
+    [options]
+    Architecture = auto
+    SigLevel = Never
+    <BLANKLINE>
+    [core]
+    Include = /m
+    <BLANKLINE>
+    [extra]
+    Include = /m
+    <BLANKLINE>
+    [multilib]
+    Include = /m
+    <BLANKLINE>
+    [ditana]
+    Include = /p
+    <BLANKLINE>
+    """
+    sections = [f"[{repository}]\nInclude = {mirrorlist}\n" for repository in ARCH_REPOSITORIES]
+    sections.append(f"[{PRODUCTION_REPOSITORY}]\nInclude = {production_mirrorlist}\n")
+    return "[options]\nArchitecture = auto\nSigLevel = Never\n\n" + "\n".join(sections)
+
+
+def fetch_file_lists(directory, mirrorlist, production_mirrorlist):
+    """Fetch the file lists of Arch's repositories and of the one users install
+    Ditana from, into directory, and say where each one is.
+
+    pacman -Fy refuses to run for anyone but root, even with a database
+    directory of its own, and fakeroot is enough to satisfy it. The
+    configuration sets no DownloadUser, so the download does not try to drop
+    to a user that fakeroot cannot become. What pacman says goes into the
+    message of a stop and into the run record, in English like the rest of
+    them.
+    """
+    for path in (mirrorlist, production_mirrorlist):
+        if not os.path.isfile(path):
+            raise CheckFailed(f"{path} is missing, and without it the file lists cannot be "
+                              f"fetched. Production is reached through the mirrorlist the "
+                              f"ditana-mirrorlist package installs, Arch's repositories "
+                              f"through the one pacman installs.")
+    conf = os.path.join(directory, "pacman.conf")
+    with open(conf, "w") as fh:
+        fh.write(pacman_conf(mirrorlist, production_mirrorlist))
+    dbpath = os.path.join(directory, "db")
+    os.makedirs(dbpath)
+    try:
+        result = subprocess.run(["fakeroot", "--", "pacman", "-Fy", "--config", conf,
+                                 "--dbpath", dbpath, "--logfile", os.devnull,
+                                 "--noprogressbar"],
+                                capture_output=True, text=True,
+                                env={**os.environ, "LC_ALL": "C"})
+    except OSError as e:
+        raise CheckFailed(f"pacman could not be run under fakeroot: {e}") from None
+    if result.returncode != 0:
+        raise CheckFailed("the file lists of core, extra, multilib and production could "
+                          "not be fetched:\n"
+                          + (result.stdout + result.stderr).strip())
+    return {repository: os.path.join(dbpath, "sync", f"{repository}.files")
+            for repository in (*ARCH_REPOSITORIES, PRODUCTION_REPOSITORY)}
+
+
+def _database_entries(path):
+    """(directory, kind, text) for each desc and files entry of a pacman database."""
+    try:
+        with tarfile.open(path, "r:*") as archive:
+            for member in archive:
+                directory, _, kind = member.name.rpartition("/")
+                if kind in ("desc", "files") and member.isfile():
+                    text = archive.extractfile(member).read().decode("utf-8", "replace")
+                    yield directory, kind, text
+    except Exception as e:
+        raise CheckFailed(f"{path} could not be read: {type(e).__name__}: {e}") from None
+
+
+def _listed_files(text):
+    """The paths a files entry lists, directories left out."""
+    return [line for line in text.splitlines()[1:] if line and not line.endswith("/")]
+
+
+def arch_ships(paths, wanted):
+    """The paths of the files a package of these file lists ships that are
+    named like one of the sonames in wanted, wherever they lie: whether the
+    loader finds one depends on where it looks for the file that needs it."""
+    found = set()
+    for path in paths:
+        for _, kind, text in _database_entries(path):
+            if kind != "files":
+                continue
+            found.update(line for line in _listed_files(text)
+                         if os.path.basename(line) in wanted)
+    return found
+
+
+# What a repository holds of a package: its version, the checksum of its
+# archive, and the paths of the files it ships.
+Held = collections.namedtuple("Held", "version sha256 files")
+
+
+def read_repository(path):
+    """name: Held for each package of a pacman files database."""
+    entries = collections.defaultdict(dict)
+    for directory, kind, text in _database_entries(path):
+        entries[directory][kind] = text
+    packages = {}
+    for directory, entry in entries.items():
+        desc = entry.get("desc", "").splitlines()
+        field = {desc[i]: desc[i + 1] for i in range(len(desc) - 1) if desc[i].startswith("%")}
+        if not all(key in field for key in ("%NAME%", "%VERSION%", "%SHA256SUM%")):
+            raise CheckFailed(f"{path} describes {directory} without its name, its version "
+                              f"or the checksum of its archive")
+        packages[field["%NAME%"]] = Held(field["%VERSION%"], field["%SHA256SUM%"],
+                                         set(_listed_files(entry.get("files", ""))))
+    return packages
+
+
+Finding = collections.namedtuple(
+    "Finding", "case package version library files production_version shipped_today_by reason")
+Result = collections.namedtuple("Result", "stops notices excepted unused")
+
+
+def classify(packages, arch_files, production, exemptions):
+    """Sort what nothing ships into what stops the release and what does not.
+
+    packages are those of the release, arch_files the paths arch_ships()
+    found, production what read_repository() says about the repository users
+    install Ditana from today.
+
+    >>> def package(name, version, needs, files=(), sha256=None):
+    ...     return Package(f"{name}.pkg.tar.zst", name, version, sha256 or f"{name}-{version}",
+    ...                    [path for path, *_ in needs] + list(files),
+    ...                    [Need(path, library, list(directories) or ["usr/lib"])
+    ...                     for path, library, *directories in needs])
+    >>> def cases(result):
+    ...     return {kind: [(f.case, f.package, f.library) for f in found]
+    ...             for kind, found in result._asdict().items() if kind != "unused"}
+
+    A library is shipped where the loader looks for it: directly in /usr/lib,
+    or in a directory of the RUNPATH of the file that needs it, in a package
+    of the release or of Arch:
+
+    >>> app = package("app", "1-1", [("usr/bin/app", "libc.so.6"),
+    ...                              ("usr/bin/app", "libapp.so.0", "usr/lib/app", "usr/lib"),
+    ...                              ("usr/bin/app", "libtheirs.so.2")],
+    ...               files=["usr/lib/app/libapp.so.0"])
+    >>> theirs = package("theirs", "2-1", [], files=["usr/lib/libtheirs.so.2"])
+    >>> cases(classify([app, theirs], {"usr/lib/libc.so.6"}, {}, []))
+    {'stops': [], 'notices': [], 'excepted': []}
+
+    and nowhere else, however close by:
+
+    >>> lost = package("lost", "1-1", [("usr/bin/lost", "libapp.so.0"),
+    ...                                ("usr/bin/lost", "libc.so.6")],
+    ...                files=["usr/lib/lost/libapp.so.0"])
+    >>> cases(classify([lost], {"usr/lib/nsight/libc.so.6"}, {}, []))["stops"]
+    [('new', 'lost', 'libapp.so.0'), ('new', 'lost', 'libc.so.6')]
+
+    What nothing ships stops a package that is new, or of which production
+    holds another build, whether its version differs or not:
+
+    >>> new = package("new", "1-1", [("usr/bin/new", "libgone.so.1")])
+    >>> changed = package("changed", "2-1", [("usr/bin/changed", "libgone.so.1")])
+    >>> rebuilt = package("rebuilt", "1-1", [("usr/bin/rebuilt", "libgone.so.1")])
+    >>> production = {"changed": Held("1-1", "changed-1-1", set()),
+    ...               "rebuilt": Held("1-1", "the build before", set())}
+    >>> cases(classify([new, changed, rebuilt], set(), production, []))["stops"]
+    [('changed', 'changed', 'libgone.so.1'), ('new', 'new', 'libgone.so.1'), ('changed', 'rebuilt', 'libgone.so.1')]
+
+    A package production holds exactly so, the same archive, is a notice when
+    Arch no longer ships what it needs, and a stop when production ships it
+    today:
+
+    >>> plugins = package("plugins", "1-1", [("usr/lib/p/a.so", "libwlroots-0.19.so")])
+    >>> production = {"plugins": Held("1-1", "plugins-1-1", {"usr/lib/p/a.so"})}
+    >>> cases(classify([plugins], set(), production, []))["notices"]
+    [('unchanged', 'plugins', 'libwlroots-0.19.so')]
+    >>> production["wlroots0.19"] = Held("0.19-1", "w", {"usr/lib/libwlroots-0.19.so"})
+    >>> r = classify([plugins], set(), production, [])
+    >>> cases(r)["stops"], r.stops[0].shipped_today_by
+    ([('taken-away', 'plugins', 'libwlroots-0.19.so')], ['wlroots0.19'])
+
+    An exemption holds for its package and library, whichever of the cases it
+    would otherwise be, and for no other package; one that matched nothing is
+    reported:
+
+    >>> crypto = package("nvidia", "2-1", [("usr/lib/libnvidia-pkcs11.so", "libcrypto.so.1.1")])
+    >>> other = package("other", "1-1", [("usr/bin/other", "libcrypto.so.1.1")])
+    >>> exemptions = [Exemption("nvidia", "libcrypto.so.1.1", "a second build"),
+    ...               Exemption("gone", "libx.so.1", "left over")]
+    >>> r = classify([crypto, other], set(), {}, exemptions)
+    >>> cases(r), r.unused
+    ({'stops': [('new', 'other', 'libcrypto.so.1.1')], 'notices': [], 'excepted': [('exempt', 'nvidia', 'libcrypto.so.1.1')]}, [Exemption(package='gone', library='libx.so.1', reason='left over')])
+    """
+    shipped = {path for package in packages for path in package.files} | arch_files
+    exempt = {(e.package, e.library): e for e in exemptions}
+    used = set()
+    stops, notices, excepted = [], [], []
+    for package in sorted(packages, key=lambda p: (p.name, p.version, p.path)):
+        missing = collections.defaultdict(list)
+        for need in package.needs:
+            if not any(f"{directory}/{need.library}" in shipped for directory in need.directories):
+                missing[need.library].append(need)
+        held = production.get(package.name)
+        for library in sorted(missing):
+            # Where any of the files that lack it would find it, and so where
+            # production ships it to them today, if it does.
+            places = {f"{directory}/{library}" for need in missing[library]
+                      for directory in need.directories}
+            finding = dict(
+                package=package.name, version=package.version, library=library,
+                files=sorted({need.path for need in missing[library]}),
+                production_version=held.version if held else None,
+                shipped_today_by=sorted(name for name, other in production.items()
+                                        if places & other.files))
+            exemption = exempt.get((package.name, library))
+            if exemption:
+                used.add((package.name, library))
+                excepted.append(Finding("exempt", reason=exemption.reason, **finding))
+            elif held is None:
+                stops.append(Finding("new", reason="", **finding))
+            elif held.sha256 != package.sha256:
+                stops.append(Finding("changed", reason="", **finding))
+            elif finding["shipped_today_by"]:
+                stops.append(Finding("taken-away", reason="", **finding))
+            else:
+                notices.append(Finding("unchanged", reason="", **finding))
+    unused = [e for e in exemptions if (e.package, e.library) not in used]
+    return Result(stops, notices, excepted, unused)
+
+
+def check(paths, exemptions=None, mirrorlist=None, production_mirrorlist=None):
+    """Read the packages, ask what Arch and production ship, and classify.
+
+    Raises CheckFailed when any part of that cannot be done, unreadable
+    packages included: all of them are named.
+    """
+    allowed = read_exemptions(exemptions or EXEMPTIONS)
+    packages, unreadable = [], []
+    for path in paths:
+        try:
+            packages.append(read_package(path))
+        except Unreadable as e:
+            unreadable.append(f"\n  {path}: {e}")
+    if unreadable:
+        raise CheckFailed("packages that could not be read:" + "".join(unreadable))
+    wanted = {need.library for package in packages for need in package.needs}
+    with tempfile.TemporaryDirectory(prefix="soname-check.", dir=SCRATCH) as directory:
+        lists = fetch_file_lists(directory, mirrorlist or MIRRORLIST,
+                                 production_mirrorlist or PRODUCTION_MIRRORLIST)
+        arch_files = arch_ships([lists[r] for r in ARCH_REPOSITORIES], wanted)
+        production = read_repository(lists[PRODUCTION_REPOSITORY])
+    return classify(packages, arch_files, production, allowed)
+
+
+def describe(finding):
+    """One line naming the package, a file and the library.
+
+    >>> f = Finding("changed", "x", "2-1", "libgone.so.1", ["usr/bin/a", "usr/bin/b"], "1-1", [], "")
+    >>> describe(f)
+    'x 2-1, 1-1 in production: usr/bin/a and 1 more file need libgone.so.1'
+    >>> describe(f._replace(production_version="2-1", files=["usr/bin/a"]))
+    'x 2-1, another build of it in production: usr/bin/a needs libgone.so.1'
+    >>> describe(f._replace(case="taken-away", version="1-1", files=["usr/bin/a"],
+    ...                     shipped_today_by=["wlroots0.19"]))
+    'x 1-1: usr/bin/a needs libgone.so.1, which wlroots0.19 in production ships today'
+    """
+    if finding.case == "new":
+        held = ", not in production yet"
+    elif finding.case != "changed":
+        held = ""
+    elif finding.production_version == finding.version:
+        held = ", another build of it in production"
+    else:
+        held = f", {finding.production_version} in production"
+    others = len(finding.files) - 1
+    files = (f"{finding.files[0]} and {others} more file{'s' if others > 1 else ''} need"
+             if others else f"{finding.files[0]} needs")
+    today = (f", which {' and '.join(finding.shipped_today_by)} in production ships today"
+             if finding.shipped_today_by else "")
+    return f"{finding.package} {finding.version}{held}: {files} {finding.library}{today}"
+
+
+STOP_HEAD = (
+    "Releasing these packages would break what works today. They need a library that "
+    "neither Arch (core, extra, multilib) nor a package of the release ships where the "
+    "loader looks for it:")
+NOTICE_HEAD = (
+    "These packages are in production exactly as they would be released, and need a "
+    "library that, where the loader looks for it, neither Arch (core, extra, multilib) "
+    "nor a package of the release ships any more:")
+CHANGED_ADVICE = (
+    "A package that is new, or another build than production holds, would arrive with "
+    "files that cannot load. If it was built before Arch changed the library, deleting "
+    "its artefacts in its clone has the next run build it again; otherwise its PKGBUILD "
+    "has to follow the library to what Arch ships now -- in the AUR for a package from "
+    "there, here for one of our own -- or the package leaves the build.")
+TAKEN_AWAY_ADVICE = (
+    "A library production ships today and the release does not goes away with the "
+    "package that ships it: that package stays in the build until nothing that needs "
+    "the library is left.")
+NOTICE_ADVICE = (
+    "The files that need it do not load, but releasing changes nothing about that, so "
+    "the run does not stop for it, and it is reported with every run until it is "
+    "settled. A rebuild links what Arch ships now, and it reaches users with a new "
+    "version: a new pkgrel in the AUR for a package from there, here for one of our "
+    "own. If nothing will ship the library again, the package leaves the build.")
+EXEMPTION_ADVICE = (
+    "If a file can do without the library -- NVIDIA builds a module a second time "
+    "for an older OpenSSL, for instance -- the package and the library go into "
+    "unshipped-libraries.tsv in ditana-build, with the reason.")
+
+
+def stop_text(result):
+    """What a stop says: every finding, then what settles each.
+
+    The findings come first, the notices that are due with the stop right
+    after them, and the advice, which is the same every night, last: notify()
+    lets 4095 bytes through to the phone, and what is cut off is the end.
+    With the advice ahead of the notices, 33 stops leave a notice behind the
+    cut:
+
+    >>> stops = [Finding("changed", f"package-{n}", "2.0-1", f"libgone-{n}.so.1",
+    ...                  [f"usr/bin/program-{n}"], "1.0-1", [], "") for n in range(33)]
+    >>> notice = Finding("unchanged", "plugins-extra", "0.10.0-2", "libwlroots-0.19.so",
+    ...                  ["usr/lib/wayfire/libpixdecor.so"], "0.10.0-2", [], "")
+    >>> text = stop_text(Result(stops, [notice], [], []))
+    >>> all(describe(f).encode() in text.encode()[:4095] for f in stops + [notice])
+    True
+    >>> text.index(describe(notice)) < text.index(CHANGED_ADVICE) < text.index(NOTICE_ADVICE)
+    True
+    """
+    lines = [STOP_HEAD] + ["  " + describe(f) for f in result.stops]
+    if result.notices:
+        lines += [NOTICE_HEAD] + ["  " + describe(f) for f in result.notices]
+    lines.append("")
+    cases = {f.case for f in result.stops}
+    if cases & {"new", "changed"}:
+        lines.append(CHANGED_ADVICE)
+    if "taken-away" in cases:
+        lines.append(TAKEN_AWAY_ADVICE)
+    if result.notices:
+        lines.append(NOTICE_ADVICE)
+    lines.append(EXEMPTION_ADVICE)
+    return "\n".join(lines)
+
+
+def notice_text(result):
+    """What is reported with every run while a package that does not change
+    needs a library Arch no longer ships: the findings, then the advice."""
+    return "\n".join([NOTICE_HEAD] + ["  " + describe(f) for f in result.notices]
+                     + ["", NOTICE_ADVICE, EXEMPTION_ADVICE])
+
+
+def report(result):
+    """Everything the check found, for the output of a run or of a check by hand.
+
+    What unshipped-libraries.tsv passes over is not shipped, and a release
+    that needs nothing else is not said to have all it needs:
+
+    >>> f = Finding("exempt", "x", "1-1", "libcrypto.so.1.1", ["usr/lib/x.so"], None, [], "why")
+    >>> print(report(Result([], [], [f], [])))
+    Every library the packages need is shipped, by Arch or by the release itself, but for those unshipped-libraries.tsv passes over.
+    <BLANKLINE>
+    Passed over, as unshipped-libraries.tsv says:
+      x 1-1: usr/lib/x.so needs libcrypto.so.1.1 -- why
+    """
+    parts = []
+    if result.stops:
+        parts.append(stop_text(result))
+    elif result.notices:
+        parts.append(notice_text(result))
+    else:
+        parts.append("Every library the packages need is shipped, by Arch or by the release "
+                     "itself" + (", but for those unshipped-libraries.tsv passes over."
+                                 if result.excepted else "."))
+    if result.excepted:
+        parts.append("Passed over, as unshipped-libraries.tsv says:\n" + "\n".join(
+            f"  {describe(f)} -- {f.reason}" for f in result.excepted))
+    if result.unused:
+        parts.append("Lines in unshipped-libraries.tsv that matched nothing, and may be "
+                     "left over from a package that changed or left the build:\n"
+                     + "\n".join(f"  {e.package}: {e.library}" for e in result.unused))
+    return "\n\n".join(parts)
+
+
+def as_record(result):
+    """The result as it goes into the run record.
+
+    >>> f = Finding("unchanged", "x", "1-1", "libgone.so.1", ["usr/bin/x"], "1-1", [], "")
+    >>> record = as_record(Result([], [f], [], []))
+    >>> record["result"], record["notices"]
+    ('passed', [{'case': 'unchanged', 'package': 'x', 'version': '1-1', 'library': 'libgone.so.1', 'files': ['usr/bin/x'], 'production-version': '1-1', 'shipped-today-by': []}])
+    """
+    def entry(finding):
+        found = {"case": finding.case, "package": finding.package,
+                 "version": finding.version, "library": finding.library,
+                 "files": finding.files,
+                 "production-version": finding.production_version,
+                 "shipped-today-by": finding.shipped_today_by}
+        if finding.reason:
+            found["reason"] = finding.reason
+        return found
+    return {
+        "result": "stopped" if result.stops else "passed",
+        "stops": [entry(f) for f in result.stops],
+        "notices": [entry(f) for f in result.notices],
+        "excepted": [entry(f) for f in result.excepted],
+        "unused-exemptions": [e._asdict() for e in result.unused],
+    }
+
+
+def from_record(record):
+    """The Result as_record() made the field of a run record of, back.
+
+    >>> f = Finding("unchanged", "x", "1-1", "libgone.so.1", ["usr/bin/x"], "1-1", [], "")
+    >>> result = Result([], [f], [f._replace(case="exempt", reason="why")],
+    ...                 [Exemption("y", "liby.so.1", "left over")])
+    >>> from_record(as_record(result)) == result
+    True
+    """
+    def finding(entry):
+        return Finding(entry["case"], entry["package"], entry["version"], entry["library"],
+                       entry["files"], entry["production-version"], entry["shipped-today-by"],
+                       entry.get("reason", ""))
+    return Result(*([finding(entry) for entry in record.get(kind, [])]
+                    for kind in ("stops", "notices", "excepted")),
+                  [Exemption(**entry) for entry in record.get("unused-exemptions", [])])
+
+
+def versions(result):
+    """Every version the texts about result name. A run record scrubs what
+    looks like an address of a server out of what it keeps, and a version
+    of four parts, as nwg-launchers has, looks like one.
+
+    >>> f = Finding("changed", "x", "0.7.1.1-1", "libgone.so.1", ["usr/bin/x"], "0.7.1.0-1", [], "")
+    >>> sorted(versions(Result([f], [f._replace(production_version=None)], [], [])))
+    ['0.7.1.0-1', '0.7.1.1-1']
+    """
+    return {version for finding in (*result.stops, *result.notices, *result.excepted)
+            for version in (finding.version, finding.production_version) if version}
+
+
+def last_check_text(record, when):
+    """What a run that stops before the check says of the last one.
+
+    record is the libraries field of the newest run record that has one, or
+    None where none has, and when the time that run started. A package that
+    lacks a library only because Arch no longer ships it is reported with
+    every run until it is settled, and a run that stops before the check --
+    at the review gate, for one -- would otherwise say nothing of it.
+
+    >>> stop = Finding("changed", "x", "2-1", "libgone.so.1", ["usr/bin/x"], "1-1", [], "")
+    >>> notice = Finding("unchanged", "y", "1-1", "libold.so.1", ["usr/bin/y"], "1-1", [], "")
+    >>> print(last_check_text(as_record(Result([stop], [notice], [], [])), "2026-12-20 02:00 UTC"))
+    The libraries were last checked by the run of 2026-12-20 02:00 UTC.
+    Releasing would have broken these, and that run stopped for them:
+      x 2-1, 1-1 in production: usr/bin/x needs libgone.so.1
+    These were in production as they would have been released, needing a library nothing ships any more:
+      y 1-1: usr/bin/y needs libold.so.1
+    >>> print(last_check_text(as_record(Result([], [], [], [])), "2026-12-20 02:00 UTC"))
+    The libraries were last checked by the run of 2026-12-20 02:00 UTC, and every library the packages need was shipped.
+    >>> print(last_check_text({"result": "not-checked", "detail": "x is missing\\nmore"},
+    ...                       "2026-12-20 02:00 UTC"))
+    The last run that came to the check of the libraries, that of 2026-12-20 02:00 UTC, could not carry it out: x is missing
+    >>> print(last_check_text(None, None))
+    No run has checked the libraries yet.
+    """
+    if record is None:
+        return "No run has checked the libraries yet."
+    if record.get("result") == "not-checked":
+        detail = (record.get("detail") or "").splitlines()
+        return (f"The last run that came to the check of the libraries, that of {when}, could "
+                f"not carry it out" + (f": {detail[0]}" if detail else "."))
+    result = from_record(record)
+    if not (result.stops or result.notices):
+        return (f"The libraries were last checked by the run of {when}, and every library the "
+                f"packages need was shipped" + (", but for those unshipped-libraries.tsv passes "
+                                                "over." if result.excepted else "."))
+    lines = [f"The libraries were last checked by the run of {when}."]
+    if result.stops:
+        lines.append("Releasing would have broken these, and that run stopped for them:")
+        lines += ["  " + describe(f) for f in result.stops]
+    if result.notices:
+        lines.append("These were in production as they would have been released, needing a "
+                     "library nothing ships any more:")
+        lines += ["  " + describe(f) for f in result.notices]
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("packages", nargs="+", help="package archives (*.pkg.tar.zst) of the release")
+    parser.add_argument("--exemptions", default=EXEMPTIONS,
+                        help=f"packages that may need a library nothing ships (default: {EXEMPTIONS})")
+    parser.add_argument("--mirrorlist", default=MIRRORLIST,
+                        help=f"mirrorlist for core, extra and multilib (default: {MIRRORLIST})")
+    parser.add_argument("--production-mirrorlist", default=PRODUCTION_MIRRORLIST,
+                        help=f"mirrorlist of production, the repository users install Ditana from "
+                             f"(default: {PRODUCTION_MIRRORLIST})")
+    args = parser.parse_args()
+    try:
+        result = check(args.packages, args.exemptions, args.mirrorlist, args.production_mirrorlist)
+    except CheckFailed as e:
+        print(f"The check could not be carried out: {e}")
+        return 1
+    print(report(result))
+    return 3 if result.stops else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

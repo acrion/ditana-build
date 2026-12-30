@@ -318,9 +318,13 @@ def run_pipeline(root, tree, script=None, manifest=None):
         # read by the nightly run on this host.
         pipeline.BUILDROOT_PACKAGE_CONF = os.path.join(root, "buildroot-package",
                                                        "makepkg.conf")
-        # The single step replaced: it runs pacman as root within this host's
+        # Two steps replaced. One runs pacman as root within this host's
         # chroot, and makes no inquiry regarding the clones present in the tree.
         pipeline.update_buildroot = lambda: None
+        # The other is the check after the loop, which reads ELF files out of
+        # package archives, where these trees hold text, and fetches the file
+        # lists of Arch and of production. soname-check-test controls it.
+        pipeline.check_libraries = lambda run, packages: None
         sys.argv = ["build-ditana-packages", "--build-only"]
         with contextlib.redirect_stdout(out):
             try:

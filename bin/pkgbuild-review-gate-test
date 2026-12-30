@@ -697,7 +697,7 @@ def state_cases(check):
               sorted(converted) == sorted([upstream, same_upstream]), converted)
         # A line for every package of the tree: said first, on the first run
         # after the change, it would fill the notification the pipeline cuts
-        # at 1500 characters, and push out what stopped the run, if anything.
+        # at 4095 bytes, and push out what stopped the run, if anything.
         check("and saying what it converted after its verdict",
               "pass  " in said and "converted " in said
               and said.index("pass  ") < said.index("converted "), said)

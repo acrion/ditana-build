@@ -48,6 +48,8 @@ half days. That is the price of the guarantee, not a defect.
 | `bin/clone-preflight-test` | Controls for that, checked against what git itself does |
 | `bin/chrome-sandbox-check` | Finds packages whose sandbox helper for Chromium is not setuid root, which aborts on Ditana |
 | `bin/chrome-sandbox-check-test` | Controls for that, against real package archives |
+| `bin/soname-check` | Finds the libraries the packages of a release need and nothing would ship, and tells what releasing would break from what is broken already |
+| `bin/soname-check-test` | Controls for that, against ELF files, packages and repositories it builds itself, and for what a stop, a notice and a check that cannot be carried out do to a run of the pipeline and its record, and for what a run that stops before the check says of the last one |
 | `bin/setup-package-clones` | Creates the package clones with the correct remote layout |
 | `bin/setup-package-clones-test` | Controls for that: each AUR package maintained here is assigned a push URL, and each directory listed in the manifest carries a build-order prefix |
 | `bin/set-clone-mtimes` | Gives a fresh clone file times that reflect the age of its content |
@@ -69,6 +71,7 @@ half days. That is the price of the guarantee, not a defect.
 | `etc/` | The chroot's pacman.conf template, the sudoers rules `setup-buildroot` installs, and the answer file used by the nightly test installation |
 | `packages.tsv` | Directory, remote name and fetch URL of every package clone |
 | `packages.d/` | Settings a package holds for its own build, organized as a folder per package directory: a piece of makepkg.conf that its build in the chroot reads after the chroot’s own |
+| `unshipped-libraries.tsv` | Libraries a package may need although nothing ships them, each with the reason |
 | `systemd/` | Timer and service for the unattended build, plus the optional drop-in that puts it inside a maintenance lock |
 | `docs/build-host.md` | How to stand a build host up from a fresh installation |
 | `docs/testing-medium.md` | What the medium the nightly test installs from has to be, and how to build one |
@@ -206,6 +209,24 @@ A folder within `packages.d/` that corresponds to no package directory in the tr
 A package can compile successfully and still be one that does not work on Ditana. The case the pipeline identifies is Chromium’s sandbox helper. Ditana refuses user namespaces for programs that have not declared a need for one, so a program built using Chromium or Electron is left only with the setuid helper `chrome-sandbox` to build its sandbox, and without it the program aborts at start.
 
 `chrome-sandbox-check` reads each package right after it is built, before it is signed, and stops the run for a helper that is not setuid root. The package is recorded as failed, with the path and the mode that were found. It covers the packages a run rebuilds; for the whole repository, run it over the archives there: `bin/chrome-sandbox-check <repository>/*.pkg.tar.zst`.
+
+## The libraries a package needs
+
+A package from the AUR is rebuilt here only when its PKGBUILD or its upstream moves. When Arch replaces a library with one of a new soname – libdisplay-info 0.4.0 brought `libdisplay-info.so.4` in place of `.so.3` on 2026-12-19 – or takes one out, as it took out `wlroots0.19`, a package built against the old one goes on needing it, and the first to notice used to be a user whose program no longer started.
+
+So before every release, `soname-check` reads which libraries each ELF file in each package of the release needs (its `NEEDED` entries), and asks whether something still ships them where the loader looks for them: a package of the release itself, or of Arch's core, extra or multilib, with a file of that name directly in `/usr/lib` – in `/usr/lib32` for a 32-bit file – or in a directory of the file's `RUNPATH`, or of its `RPATH` if it has no `RUNPATH`, with `$ORIGIN` standing for the directory the file lies in. A file of that name anywhere else is no library the loader would load for it: Arch keeps an old `libicuuc.so.76` in directories of nsight-compute's and nsight-systems' own, and a program that needs it does not start on a system with ICU 78. Only ELF files for x86 are read: firmware for another processor is ELF as well, and needs nothing of this system. The check comes once every package of the run has been built and staged, rebuilt or not, since only then is it known what the run would release, and before the repository database reaches testing.
+
+What nothing ships is judged against production, the repository users install from, reached as they reach it, through `/etc/pacman.d/ditana-mirrorlist`:
+
+- A package that is new, or of which production holds another build, stops the run: releasing it would ship files that cannot load. Another build is told by the checksum of the archive, which the database of production keeps, and not by the version: the pipeline builds a package again under the version it has after a change in `packages.d/`, for a toolchain rebuild, or once its artefacts are deleted, and a build host seeded from another one holds the builds made there.
+- So does a library that production ships today and the release would not, whichever package needs it: releasing would take it away from users who install the package that needs it afterwards, and, where the package that ships it stays in the build in a version without it, from those who have it installed already, with their next upgrade.
+- A package that production holds exactly as it would be released, the same archive, and that lacks a library only because Arch no longer ships it, does not stop the run. Its files do not load on users' machines either way, so stopping would change nothing about it and hold back every other package. Every run reports it instead, naming the package, a file and the library, until it is settled – by a new version built against what Arch ships now, or by the package leaving the build: a run that comes to the check through `ditana-notify`, and a run that stops before it, at the review gate for one, in its own message, with what the last run that came to the check found and when that run started.
+
+The message of a stop names the package, a file and the library of each finding, and what settles it; a notice that is due in the same night goes into that message rather than into a second one. The findings come first and the advice after them, since a push to the phone ends after 4095 bytes. Everything the check found, the stops, the notices and what it passed over, goes into the run record under `libraries`, and a check that could not be carried out, for whatever reason, is recorded there as `not-checked`.
+
+A package may need a library on purpose that nothing ships. `unshipped-libraries.tsv` lists such a package and library, one line each, with the reason, and the check passes over them, whether the package is new, changed or neither. The package is named as pacman names it, since a package directory may build several. nvidia-580xx-utils is the first: NVIDIA ships its PKCS#11 module built against OpenSSL 1.1 beside the same module built against OpenSSL 3, and only the second finds its library on Arch. A line without a reason stops the run, and a line that matched nothing is named in the output of the run and in its record, so that one left over from a package that changed or left the build can be found.
+
+The check fails closed. A package it cannot read, an ELF file in one whose headers point past its end, file lists it cannot fetch, a missing mirrorlist, an `unshipped-libraries.tsv` that is malformed or not UTF-8, or any other error that keeps it from looking stop the run: a release whose libraries nobody looked at is the one the check exists to prevent. It fetches the file lists of core, extra, multilib and production with every run, some 50 MB, using `pacman -Fy` under `fakeroot` into a directory of its own below `/var/tmp`, and `/etc/pacman.d/mirrorlist` for Arch's repositories. Run by hand, it takes package archives and says the same as in a run: `bin/soname-check <repository>/*.pkg.tar.zst`.
 
 ## Signing, and where the key lives
 

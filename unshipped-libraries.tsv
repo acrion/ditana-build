@@ -1,0 +1,17 @@
+# Libraries a package may need although neither Arch (core, extra, multilib)
+# nor a package of the release ships them. bin/soname-check, which
+# build-ditana-packages runs before every release, passes over them, instead
+# of stopping the run or reporting them with every run.
+#
+# One line per package and library, with the reason, separated by tabs. The
+# package is named as pacman names it, not by its directory in packages.tsv:
+# a directory may build several packages. The reason is not optional, since a
+# file needing a library that nothing ships does not load, and a line here
+# says why that does not matter. A line without one stops the run.
+#
+# A line that matched nothing is named in the output of the run and in its
+# record, so that one left over from a package that changed or left the
+# build can be found and taken out.
+#
+# package<TAB>library<TAB>reason
+nvidia-580xx-utils	libcrypto.so.1.1	NVIDIA ships its PKCS#11 module built against OpenSSL 1.1 (libnvidia-pkcs11.so) beside the same module built against OpenSSL 3 (libnvidia-pkcs11-openssl3.so); Arch ships OpenSSL 3, which the second one loads.

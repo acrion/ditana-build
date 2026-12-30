@@ -61,11 +61,17 @@ REVIEW_GATE = os.path.join(HERE, "pkgbuild-review-gate")
 SRCDEST_PREFLIGHT = os.path.join(HERE, "makepkg-srcdest-preflight")
 CLONE_PREFLIGHT = os.path.join(HERE, "clone-preflight")
 CHROME_SANDBOX_CHECK = os.path.join(HERE, "chrome-sandbox-check")
+SONAME_CHECK = os.path.join(HERE, "soname-check")
 # The maintenance contract routes every message via one entry point, so that the
 # transport is set up once in maintenance.conf and the host name is prefixed
 # consistently. Calling a transport directly from here would constitute a second
 # implementation of that.
 DITANA_NOTIFY = "/usr/bin/ditana-notify"
+# ntfy, which delivers the push, takes a body of up to 4095 bytes as the
+# message. One of 4096 bytes or more, its message-size-limit, or one that is
+# not UTF-8, it turns into an attachment without a word, and the phone shows
+# a file to fetch instead of the text. See push_body().
+PUSH_BYTES = 4095
 # Beside the package tree, not beside the script: a run record describes a run
 # of this tree, and the script is reached through a symlink whose target
 # os.path.abspath does not resolve -- so keying it to the script put the
@@ -116,6 +122,13 @@ class RunRecord:
         self.outcome = "incomplete"
         self.message = ""
         self.log_files = {}
+        # What check_libraries() found, or why it could not look. None for a
+        # run that stopped before it, and then the record has no such field.
+        self.libraries = None
+        # Strings the message keeps as they are, scrub() or not: the versions
+        # the texts of soname-check name, the archives they name by file
+        # name, and what last_check() says. See scrub().
+        self.verbatim = set()
 
     @property
     def stem(self):
@@ -166,9 +179,29 @@ class RunRecord:
             pass
 
     @classmethod
-    def scrub(cls, text):
+    def scrub(cls, text, keep=()):
+        """text without what would leak infrastructure detail, but for the
+        strings in keep, which stay as they are wherever they occur.
+
+        The rule for an address cannot tell one from a version of four parts,
+        and a text of soname-check names versions. nwg-launchers 0.7.1.1-1
+        came out of it as "nwg-launchers <server>-1":
+
+        >>> RunRecord.scrub("nwg-launchers 0.7.1.1-1, from 192.0.2.1")
+        'nwg-launchers <server>-1, from <server>'
+        >>> RunRecord.scrub("nwg-launchers 0.7.1.1-1, from 192.0.2.1", keep={"0.7.1.1-1"})
+        'nwg-launchers 0.7.1.1-1, from <server>'
+        """
+        held = {}
+        for kept in sorted({k for k in keep if k}, key=len, reverse=True):
+            if kept in text:
+                token = f"\0{len(held)}\0"
+                held[token] = kept
+                text = text.replace(kept, token)
         for pattern, replacement in cls.SCRUB:
             text = pattern.sub(replacement, text)
+        for token, kept in held.items():
+            text = text.replace(token, kept)
         return text
 
     def package(self, name, status, detail="", seconds=None):
@@ -198,11 +231,11 @@ class RunRecord:
         used "published" for a state that had reached testing and nobody else.
         """
         self.outcome = outcome
-        self.message = self.scrub(message)
+        self.message = self.scrub(message, self.verbatim)
 
     def as_dict(self):
         finished = datetime.datetime.now(datetime.timezone.utc)
-        return {
+        record = {
             "started": self.started.isoformat(timespec="seconds"),
             "finished": finished.isoformat(timespec="seconds"),
             "seconds": round((finished - self.started).total_seconds(), 1),
@@ -214,6 +247,9 @@ class RunRecord:
             },
             "packages": self.packages,
         }
+        if self.libraries is not None:
+            record["libraries"] = self.libraries
+        return record
 
     def write(self, directory):
         """Write this run and refresh the rolling index. Never raises."""
@@ -261,10 +297,36 @@ def notify(title, body):
         print(f"--- {title}: {body}")
         return
     try:
-        subprocess.run([DITANA_NOTIFY, title, body[:1500]],
+        subprocess.run([DITANA_NOTIFY, title, push_body(body)],
                        timeout=60, capture_output=True)
     except Exception as e:
         print(f"(notification failed: {e}) --- {title}: {body}")
+
+
+def push_body(body):
+    """As much of body as ntfy delivers as a message: its first PUSH_BYTES
+    bytes, counted as the argument reaches ditana-notify, and nothing of a
+    character the cut would split -- half of one is not UTF-8, and would make
+    an attachment of the whole push.
+
+    >>> push_body("x" * 4095) == "x" * 4095
+    True
+    >>> len(push_body("x" * 4096).encode())
+    4095
+
+    Counted in bytes and not in characters, of which ä takes two:
+
+    >>> len(push_body("ä" * 4095).encode())
+    4094
+    >>> push_body("x" * 4094 + "ä")[-1]
+    'x'
+    """
+    # Encoded as subprocess encodes an argument: a byte that is not UTF-8,
+    # from a file name for one, raises nothing here, as it raises nothing there.
+    data = body.encode("utf-8", "surrogateescape")
+    if len(data) <= PUSH_BYTES:
+        return body
+    return data[:PUSH_BYTES].decode("utf-8", "ignore")
 
 
 def release_to_production():
@@ -353,6 +415,122 @@ def chrome_sandbox_check(pkg_name, zst_files):
     result = subprocess.run([CHROME_SANDBOX_CHECK, *zst_files], capture_output=True, text=True)
     if result.returncode != 0:
         raise RunAborted(f"{pkg_name} cannot be shipped:\n" + result.stdout.strip())
+
+
+def soname_check():
+    """soname-check, loaded as a module, for its findings as data: the run
+    record keeps all of them, and only some of them stop the run."""
+    if not os.path.exists(SONAME_CHECK):
+        raise RunAborted(f"{SONAME_CHECK} is missing")
+    loader = importlib.machinery.SourceFileLoader("soname_check", SONAME_CHECK)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def check_libraries(run, packages):
+    """Stop before a release that would break what works for users today.
+
+    packages are the archives of every package the run stages, rebuilt or
+    not: what the run would release. So this comes after the last of them,
+    and before the repository database reaches testing. soname-check finds
+    the libraries their ELF files need and nothing would ship, and sorts them
+    by what releasing would do to users; its docstring says how.
+
+    What would break stops the run, every such finding named in the message.
+    A package that is in production exactly as it would be released, and
+    lacks a library only because Arch no longer ships it, does not: stopping
+    would change nothing about it and hold back everything else. It is
+    reported instead, with every run until it is settled -- in the message of
+    the stop if there is one, and by a run that stops before this from the
+    record of the last one that came here; see last_check(). Whatever the
+    check found, or why it could not look, goes into the run record.
+
+    A check that cannot be carried out stops the run too, whatever kept it
+    from being carried out, and is recorded as not-checked. A release whose
+    libraries nobody looked at is the one this exists to prevent.
+    """
+    print("--- Checking the libraries the packages need...")
+    # The texts of the check name versions, and an archive it cannot read by
+    # its file name, and RunRecord.scrub() would take a version of four parts
+    # for the address of a server.
+    run.verbatim.update(os.path.basename(path) for path in packages)
+    check = None
+    try:
+        check = soname_check()
+        result = check.check(packages)
+    except Exception as e:
+        # Its own failures read as sentences already. Anything else -- a
+        # /var/tmp that cannot be written, for one -- needs its type to be
+        # identifiable at all.
+        known = (RunAborted, check.CheckFailed) if check else (RunAborted,)
+        detail = str(e) if isinstance(e, known) else f"{type(e).__name__}: {e}"
+        run.libraries = {"result": "not-checked",
+                         "detail": RunRecord.scrub(detail, run.verbatim)[:2000]}
+        raise RunAborted(f"the libraries the packages of this release need could not "
+                         f"be checked:\n{detail}") from None
+    run.verbatim.update(check.versions(result))
+    print(check.report(result))
+    run.libraries = check.as_record(result)
+    if result.stops:
+        raise RunAborted(check.stop_text(result))
+    if result.notices:
+        notify("Ditana packages need libraries Arch no longer ships",
+               check.notice_text(result))
+
+
+def last_libraries():
+    """When the newest run on record that came to check_libraries() started,
+    and the libraries field of its record; None if no run has. Never raises.
+
+    The records are named after the time their run started, and the run
+    asking has not written its own yet.
+    """
+    try:
+        names = sorted((name for name in os.listdir(RUN_RECORDS)
+                        if name.endswith(".json") and name != "index.json"), reverse=True)
+    except OSError:
+        return None
+    for name in names:
+        try:
+            with open(os.path.join(RUN_RECORDS, name)) as fh:
+                record = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict) and record.get("libraries") is not None:
+            return record.get("started", name), record["libraries"]
+    return None
+
+
+def last_check(run):
+    """What a run that stops before check_libraries() says about the
+    libraries, after what stopped it: what the last run that came to the
+    check found, and when that run started.
+
+    A package that lacks a library only because Arch no longer ships it is
+    reported with every run until it is settled, and a run that stops at the
+    review gate -- about every three and a half days -- never comes to the
+    check. Empty for a run that did. Never raises: the stop matters more.
+    """
+    if run.libraries is not None:
+        return ""
+    try:
+        found = last_libraries()
+        check = soname_check()
+        if found is None:
+            text = check.last_check_text(None, None)
+        else:
+            started, libraries = found
+            when = datetime.datetime.fromisoformat(started).astimezone(datetime.timezone.utc)
+            text = check.last_check_text(libraries, when.strftime("%Y-%m-%d %H:%M UTC"))
+    except Exception as e:
+        print(f"(could not say what the last check of the libraries found: {e})")
+        return ""
+    # Made from a record that is public already, and kept as it is: scrub()
+    # would take a version of four parts in it for an address.
+    run.verbatim.add(text)
+    return "\n\n" + text
 
 
 def review_pull(pkg_root):
@@ -1995,6 +2173,8 @@ def main():
         subprocess.run(["gpg", "--list-keys"], check=True)
 
     rebuilt = []
+    # Every package the run stages, rebuilt or current: what it would release.
+    released = []
     run = RunRecord()
 
     def record_and_upload():
@@ -2202,9 +2382,14 @@ def main():
                 # the chroot with an empty Ditana repository, and every package
                 # that depends on another Ditana package failed to resolve.
                 add_to_local_repo(zst_files, sign=not args.build_only)
+                released += zst_files
 
                 run.package(pkg_name, "rebuilt" if should_process else "current",
                             seconds=time.monotonic() - pkg_started)
+
+        # Only now is it known what the run would release, and the database
+        # that makes it a repository has not reached testing yet.
+        check_libraries(run, released)
 
         if not args.build_only:
             print("Copying main files...")
@@ -2213,16 +2398,19 @@ def main():
     except RunAborted as e:
         # Nothing has been released, so the production repository is untouched
         # and still consistent. That is the point of stopping here.
-        print(f"Run aborted: {e}")
-        run.finish("held-back", str(e))
+        message = str(e) + last_check(run)
+        print(f"Run aborted: {message}")
+        run.finish("held-back", message)
         record_and_upload()
-        notify("Ditana build stopped", str(e))
+        notify("Ditana build stopped", message)
         sys.exit(1)
     except Exception as e:
-        print(f"Error: {e}")
-        run.finish("held-back", f"{type(e).__name__}: {e}")
+        last = last_check(run)
+        print(f"Error: {e}{last}")
+        message = f"{type(e).__name__}: {e}{last}"
+        run.finish("held-back", message)
         record_and_upload()
-        notify("Ditana build failed", f"{type(e).__name__}: {e}")
+        notify("Ditana build failed", message)
         sys.exit(1)
 
     # The release happens only on this path: every package built, every gate
